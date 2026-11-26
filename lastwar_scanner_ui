@@ -1,0 +1,3163 @@
+
+#!/usr/bin/env python3
+"""Cross-platform Last War: Survival world map & zombie boss scanner with Web UI.
+Works on both Ubuntu/Linux and Windows 10/11.
+Serves a live auto-updating tactical dashboard on http://127.0.0.1:8765.
+"""
+
+import argparse
+import csv
+import datetime
+import glob
+import http.server
+import io
+import ipaddress
+import json
+import os
+import pathlib
+import queue
+import re
+import shutil
+import sqlite3
+import struct
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+import webbrowser
+import zlib
+from collections import Counter, deque
+from functools import lru_cache
+
+try:
+    import pwd
+except ImportError:
+    pwd = None
+
+try:
+    import zstandard as zstd
+except ImportError:
+    zstd = None
+
+
+try:
+    from compression import zstd as stdlib_zstd
+except ImportError:
+    stdlib_zstd = None
+
+IS_WINDOWS = os.name == 'nt'
+ZSTD_MAGIC = b'\x28\xb5\x2f\xfd'
+LENC_KEY = bytes.fromhex('e916bd5e0105ffd6514ca6d01177e39d26eaca762d9cbb899b6a1cdfa4f43255')
+LENC_NONCE = bytes.fromhex('835e212a03453039b83ee25a')
+
+BUILTIN_MONSTER_CATALOG = {
+    1030000: {'level': 10, 'type': '7', 'boss': 0, 'special': '9', 'power': 670000},
+    1030001: {'level': 10, 'type': '7', 'boss': 0, 'special': '9', 'power': 670000},
+    1030002: {'level': 10, 'type': '7', 'boss': 0, 'special': '9', 'power': 670000},
+    1030023: {'level': 10, 'type': '7', 'boss': 0, 'special': '9', 'power': 663000},
+    1030024: {'level': 5, 'type': '7', 'boss': 1, 'special': '10', 'power': 7980000},
+}
+
+for _idx, _lvl in enumerate(range(5, 105, 5)):
+    BUILTIN_MONSTER_CATALOG[1030003 + _idx] = {
+        'level': _lvl,
+        'type': '7',
+        'boss': 1,
+        'special': '10',
+        'power': 0
+    }
+
+
+for _idx, _lvl in enumerate(range(5, 155, 5)):
+    BUILTIN_MONSTER_CATALOG[1031001 + _idx] = {
+        'level': _lvl,
+        'type': '7',
+        'boss': 1,
+        'special': '10',
+        'power': 0
+    }
+
+
+for _idx in range(35):
+    BUILTIN_MONSTER_CATALOG[9 + _idx] = {
+        'level': _idx + 1,
+        'type': '3',
+        'boss': 1,
+        'special': '0',
+        'power': 0
+    }
+
+
+for _idx in range(30):
+    BUILTIN_MONSTER_CATALOG[109 + _idx] = {
+        'level': _idx + 1,
+        'type': '3',
+        'boss': 1,
+        'special': '5',
+        'power': 0
+    }
+
+
+def _configure_console_utf8():
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, 'reconfigure'):
+            try:
+                stream.reconfigure(encoding='utf-8', errors='replace')
+            except Exception:
+                pass
+
+
+def _rotl32(v, c):
+    return ((v << c) & 0xffffffff) | (v >> (32 - c))
+
+
+def _chacha_quarter_round(x, a, b, c, d):
+    x[a] = (x[a] + x[b]) & 0xffffffff
+    x[d] = _rotl32(x[d] ^ x[a], 16)
+    x[c] = (x[c] + x[d]) & 0xffffffff
+    x[b] = _rotl32(x[b] ^ x[c], 12)
+    x[a] = (x[a] + x[b]) & 0xffffffff
+    x[d] = _rotl32(x[d] ^ x[a], 8)
+    x[c] = (x[c] + x[d]) & 0xffffffff
+    x[b] = _rotl32(x[b] ^ x[c], 7)
+
+
+def _chacha_block(key, counter, nonce, rounds=8):
+    state = [
+        0x61707865, 0x3320646e, 0x79622d32, 0x6b206574,
+        *struct.unpack('<8I', key),
+        counter & 0xffffffff,
+        *struct.unpack('<3I', nonce)
+    ]
+    working = list(state)
+
+    for _ in range(rounds // 2):
+        _chacha_quarter_round(working, 0, 4, 8, 12)
+        _chacha_quarter_round(working, 1, 5, 9, 13)
+        _chacha_quarter_round(working, 2, 6, 10, 14)
+        _chacha_quarter_round(working, 3, 7, 11, 15)
+        _chacha_quarter_round(working, 0, 5, 10, 15)
+        _chacha_quarter_round(working, 1, 6, 11, 12)
+        _chacha_quarter_round(working, 2, 7, 8, 13)
+        _chacha_quarter_round(working, 3, 4, 9, 14)
+
+
+    out = bytearray(64)
+
+    for i in range(16):
+        struct.pack_into('<I', out, i * 4, working[i] & 0xffffffff)
+
+
+    return bytes(out)
+
+
+def _chacha8_decrypt(key, nonce, data, counter=0):
+    out = bytearray(len(data))
+
+    for off in range(0, len(data), 64):
+        ks = _chacha_block(key, counter, nonce, rounds=8)
+        counter = (counter + 1) & 0xffffffff
+        blk = data[off:off + 64]
+
+        for j in range(len(blk)):
+            out[off + j] = blk[j] ^ ks[j]
+
+
+    return bytes(out)
+
+
+def _decrypt_lenc(blob):
+    if not blob.startswith(b'LENC'):
+        return blob
+
+    dec = _chacha8_decrypt(LENC_KEY, LENC_NONCE, blob[4:], counter=0)
+    return zlib.decompress(dec)
+
+
+def _parse_lua_monster_table(dec):
+    hdr_marker = b'\x00\x00\x00\x00\x00\x00(w@\x01'
+    pos = dec.find(hdr_marker)
+
+    if pos < 0:
+        return {}
+
+    p = pos + len(hdr_marker)
+    sz_src = dec[p]
+    p += 1
+
+    if sz_src == 0xFF:
+        sz_src = struct.unpack_from('<I', dec, p)[0]
+        p += 4
+
+    if sz_src > 0:
+        p += sz_src - 1
+
+    _, _, _, _, _, sizecode = struct.unpack_from('<IIBBBI', dec, p)
+    p += 15
+    code = [struct.unpack_from('<I', dec, p + i * 4)[0] for i in range(sizecode)]
+    p += sizecode * 4
+    sizek = struct.unpack_from('<I', dec, p)[0]
+    p += 4
+    consts = []
+
+    for _ in range(sizek):
+        t = dec[p]
+        p += 1
+
+        if t == 0:
+            consts.append(None)
+        elif t == 1:
+            consts.append(bool(dec[p]))
+            p += 1
+        elif t == 3:
+            consts.append(struct.unpack_from('<d', dec, p)[0])
+            p += 8
+        elif t == 0x13:
+            consts.append(struct.unpack_from('<q', dec, p)[0])
+            p += 8
+        elif t in (4, 0x14):
+            sz = dec[p]
+            p += 1
+
+            if sz == 0xFF:
+                sz = struct.unpack_from('<I', dec, p)[0]
+                p += 4
+
+            consts.append('' if sz == 0 else dec[p:p + sz - 1].decode(errors='replace'))
+            p += max(0, sz - 1)
+        else:
+            return {}
+
+
+    regs = [None] * 256
+    pc = 0
+
+    while pc < len(code):
+        ins = code[pc]
+        op = ins & 0x3F
+        a = (ins >> 6) & 0xFF
+        c = (ins >> 14) & 0x1FF
+        b = (ins >> 23) & 0x1FF
+        bx = (ins >> 14) & 0x3FFFF
+
+        if op == 1:
+            regs[a] = consts[bx]
+        elif op == 0:
+            regs[a] = regs[b]
+        elif op == 2:
+            pc += 1
+            ax = code[pc] >> 6
+            regs[a] = consts[ax]
+        elif op == 10:
+            tbl = regs[a]
+
+            if isinstance(tbl, dict):
+                kb = consts[b - 256] if b >= 256 else regs[b]
+                vc = consts[c - 256] if c >= 256 else regs[c]
+                tbl[kb] = vc
+        elif op == 11:
+            regs[a] = {}
+        elif op == 43:
+            tbl = regs[a]
+
+            if isinstance(tbl, dict):
+                if c == 0:
+                    pc += 1
+                    cv = code[pc] >> 6
+                else:
+                    cv = c
+
+                base = (cv - 1) * 50
+
+                for i in range(1, b + 1):
+                    tbl[base + i] = regs[a + i]
+        elif op == 4:
+            for i in range(a, a + b + 1):
+                regs[i] = None
+        elif op == 3:
+            regs[a] = bool(b)
+
+            if c:
+                pc += 1
+        elif op == 38:
+            break
+
+        pc += 1
+
+
+    r0 = regs[0]
+
+    if not isinstance(r0, dict):
+        return {}
+
+    idx = r0.get('index', {})
+    data = r0.get('data', {})
+
+    def col(name):
+        v = idx.get(name)
+        return v[1] if isinstance(v, dict) else v
+
+    c_lvl = col('level')
+    c_type = col('type')
+    c_boss = col('boss')
+    c_spec = col('special')
+    c_pow = col('recommend_power')
+    catalog = {}
+
+    for mid, row in data.items():
+        if not isinstance(mid, int) or not isinstance(row, dict):
+            continue
+
+        catalog[mid] = {
+            'level': row.get(c_lvl),
+            'type': str(row.get(c_type) or ''),
+            'boss': int(row.get(c_boss) or 0),
+            'special': str(row.get(c_spec) or ''),
+            'power': int(row.get(c_pow) or 0)
+        }
+
+
+    return catalog
+
+
+def _real_user_home():
+    if not IS_WINDOWS and pwd is not None:
+        sudo_user = os.environ.get('SUDO_USER')
+
+        if sudo_user and sudo_user != 'root':
+            try:
+                return pathlib.Path(pwd.getpwnam(sudo_user).pw_dir)
+            except KeyError:
+                pass
+
+    return pathlib.Path.home()
+
+
+def _find_monster_table_files():
+    home = _real_user_home()
+    patterns = []
+
+    if IS_WINDOWS:
+        roots = [home / 'AppData' / 'LocalLow']
+        local_app = os.environ.get('LOCALAPPDATA')
+
+        if local_app:
+            roots.append(pathlib.Path(local_app).parent / 'LocalLow')
+
+
+        for root in roots:
+            patterns.append(str(root / 'FunFly' / 'Last War-Survival Game' / 'table' / 'table_*.data'))
+    else:
+        patterns.extend([
+            str(home / '.steam/debian-installation/steamapps/compatdata/*/pfx/drive_c/users/steamuser/AppData/LocalLow/FunFly/Last War-Survival Game/table/table_*.data'),
+            str(home / 'games/lastwar-old-prefixes/*/pfx/drive_c/users/steamuser/AppData/LocalLow/FunFly/Last War-Survival Game/table/table_*.data'),
+        ])
+
+
+    candidates = []
+
+    for pat in patterns:
+        candidates.extend(glob.glob(pat))
+
+
+    return candidates
+
+
+def load_monster_catalog(output_dir):
+    import zipfile
+
+    catalog = dict(BUILTIN_MONSTER_CATALOG)
+    candidates = _find_monster_table_files()
+    local_cache = pathlib.Path(__file__).resolve().parent / 'monster_catalog.json'
+    cache_path = output_dir / 'monster_catalog.json'
+
+    if not candidates:
+        for fallback in (cache_path, local_cache):
+            if fallback.exists():
+                try:
+                    cached = json.loads(fallback.read_text(encoding='utf-8'))
+
+                    if isinstance(cached.get('monsters'), dict):
+                        for k, v in cached['monsters'].items():
+                            catalog[int(k)] = v
+
+
+                        return catalog
+                except Exception:
+                    pass
+
+
+        return catalog
+
+    latest_table = max(candidates, key=lambda p: os.path.getmtime(p))
+    table_name = os.path.basename(latest_table)
+
+    if cache_path.exists():
+        try:
+            cached = json.loads(cache_path.read_text(encoding='utf-8'))
+
+            if cached.get('source') == table_name and isinstance(cached.get('monsters'), dict):
+                for k, v in cached['monsters'].items():
+                    catalog[int(k)] = v
+
+
+                return catalog
+        except Exception:
+            pass
+
+
+    try:
+        with zipfile.ZipFile(latest_table, 'r') as z:
+            if 'lw_world_monster' in z.namelist():
+                dec = _decrypt_lenc(z.read('lw_world_monster'))
+                parsed = _parse_lua_monster_table(dec)
+
+                if parsed:
+                    catalog.update(parsed)
+                    output_dir.mkdir(parents=True, exist_ok=True)
+                    cache_path.write_text(json.dumps({
+                        'source': table_name,
+                        'monsters': {str(k): v for k, v in parsed.items()}
+                    }), encoding='utf-8')
+    except Exception:
+        pass
+
+
+    return catalog
+
+
+def classify_monster(monster_id, catalog):
+    info = catalog.get(monster_id)
+
+    if info is None:
+        return {
+            'type': f'Unknown Monster ({monster_id})',
+            'is_boss': False,
+            'level': None,
+            'power': 0
+        }
+
+    m_type = str(info.get('type', ''))
+    is_boss_flag = int(info.get('boss') or 0) == 1
+    lvl = info.get('level')
+    power = int(info.get('power') or 0)
+
+    if is_boss_flag and m_type == '7':
+        label = 'Zombie Boss'
+    elif is_boss_flag and m_type == '3':
+        label = 'Doom Elite'
+    elif is_boss_flag:
+        label = f'World Boss (T{m_type})'
+    else:
+        label = 'Small Zombie'
+
+    return {
+        'type': label,
+        'is_boss': is_boss_flag,
+        'level': lvl,
+        'power': power
+    }
+
+
+def varint(buf, i):
+    v = 0
+    s = 0
+
+    while True:
+        if i >= len(buf):
+            raise ValueError('Truncated varint')
+
+        b = buf[i]
+        i += 1
+        v |= (b & 0x7f) << s
+
+        if not (b & 0x80):
+            return v, i
+
+        s += 7
+
+
+def fields(buf):
+    i = 0
+    out = {}
+
+    while i < len(buf):
+        tag, i = varint(buf, i)
+        fn = tag >> 3
+        wt = tag & 7
+
+        if wt == 0:
+            val, i = varint(buf, i)
+        elif wt == 2:
+            ln, i = varint(buf, i)
+
+            if i + ln > len(buf):
+                raise ValueError('Truncated len')
+
+            val = bytes(buf[i:i + ln])
+            i += ln
+        elif wt == 5:
+            if i + 4 > len(buf):
+                raise ValueError('Truncated 32')
+
+            val = struct.unpack_from('<I', buf, i)[0]
+            i += 4
+        elif wt == 1:
+            if i + 8 > len(buf):
+                raise ValueError('Truncated 64')
+
+            val = struct.unpack_from('<Q', buf, i)[0]
+            i += 8
+        else:
+            raise ValueError(f'Unknown wire type {wt}')
+
+        out.setdefault(fn, []).append(val)
+
+
+    return out
+
+
+def first_int(d, fn):
+    vals = d.get(fn)
+
+    if not vals:
+        return None
+
+    for v in vals:
+        if isinstance(v, int):
+            return v
+
+
+    return None
+
+
+def sfs_read(b, p):
+    t = b[p]
+    p += 1
+
+    if t == 0:
+        return None, p
+    elif t == 1:
+        return bool(b[p]), p + 1
+    elif t == 2:
+        return struct.unpack_from('>b', b, p)[0], p + 1
+    elif t == 3:
+        return struct.unpack_from('>h', b, p)[0], p + 2
+    elif t == 4:
+        return struct.unpack_from('>i', b, p)[0], p + 4
+    elif t == 5:
+        return struct.unpack_from('>q', b, p)[0], p + 8
+    elif t == 6:
+        return struct.unpack_from('>f', b, p)[0], p + 4
+    elif t == 7:
+        return struct.unpack_from('>d', b, p)[0], p + 8
+    elif t == 8:
+        sz = struct.unpack_from('>H', b, p)[0]
+        p += 2
+        return b[p:p + sz].decode(errors='replace'), p + sz
+    elif t == 9:
+        cnt = struct.unpack_from('>H', b, p)[0]
+        p += 2
+        return [bool(x) for x in b[p:p + cnt]], p + cnt
+    elif t == 10:
+        cnt = struct.unpack_from('>I', b, p)[0]
+        p += 4
+        return bytes(b[p:p + cnt]), p + cnt
+    elif t == 11:
+        cnt = struct.unpack_from('>H', b, p)[0]
+        p += 2
+        return list(struct.unpack_from(f'>{cnt}h', b, p)), p + cnt * 2
+    elif t == 12:
+        cnt = struct.unpack_from('>H', b, p)[0]
+        p += 2
+        return list(struct.unpack_from(f'>{cnt}i', b, p)), p + cnt * 4
+    elif t == 13:
+        cnt = struct.unpack_from('>H', b, p)[0]
+        p += 2
+        return list(struct.unpack_from(f'>{cnt}q', b, p)), p + cnt * 8
+    elif t == 14:
+        cnt = struct.unpack_from('>H', b, p)[0]
+        p += 2
+        return list(struct.unpack_from(f'>{cnt}f', b, p)), p + cnt * 4
+    elif t == 15:
+        cnt = struct.unpack_from('>H', b, p)[0]
+        p += 2
+        return list(struct.unpack_from(f'>{cnt}d', b, p)), p + cnt * 8
+    elif t == 16:
+        cnt = struct.unpack_from('>H', b, p)[0]
+        p += 2
+        res = []
+
+        for _ in range(cnt):
+            sz = struct.unpack_from('>H', b, p)[0]
+            p += 2
+            res.append(b[p:p + sz].decode(errors='replace'))
+            p += sz
+
+
+        return res, p
+    elif t == 17:
+        cnt = struct.unpack_from('>H', b, p)[0]
+        p += 2
+        arr = []
+
+        for _ in range(cnt):
+            v, p = sfs_read(b, p)
+            arr.append(v)
+
+
+        return arr, p
+    elif t in (18, 19):
+        if t == 19:
+            cname_len = struct.unpack_from('>H', b, p)[0]
+            p += 2 + cname_len
+
+        cnt = struct.unpack_from('>H', b, p)[0]
+        p += 2
+        obj = {}
+
+        for _ in range(cnt):
+            klen = struct.unpack_from('>H', b, p)[0]
+            p += 2
+            k = b[p:p + klen].decode(errors='replace')
+            p += klen
+            v, p = sfs_read(b, p)
+            obj[k] = v
+
+
+        return obj, p
+    else:
+        raise ValueError(f'Unknown SFS type {t}')
+
+
+def decompress_zstd_chunk(compressed_data, max_size=1048576, dctx=None):
+    if dctx is not None:
+        try:
+            return dctx.decompress(compressed_data, max_output_size=max_size)
+        except Exception:
+            return None
+
+    if zstd is not None:
+        try:
+            return zstd.ZstdDecompressor().decompress(compressed_data, max_output_size=max_size)
+        except Exception:
+            return None
+
+    if stdlib_zstd is not None:
+        try:
+            return stdlib_zstd.decompress(compressed_data)
+        except Exception:
+            return None
+
+    try:
+        proc = subprocess.run(
+            ['zstd', '-d', '-c', '-q'],
+            input=compressed_data,
+            capture_output=True,
+            check=True
+        )
+        return proc.stdout
+    except Exception:
+        return None
+
+
+@lru_cache(maxsize=8192)
+def parse_local_ts_ms(ts_str):
+    if not ts_str:
+        return None
+
+    try:
+        dt = datetime.datetime.strptime(ts_str, '%Y-%m-%d %H:%M:%S')
+        return int(dt.timestamp() * 1000)
+    except Exception:
+        return None
+
+
+@lru_cache(maxsize=8192)
+def parse_iso_ts_ms(iso_str):
+    if not iso_str:
+        return None
+
+    try:
+        dt = datetime.datetime.strptime(iso_str, '%Y-%m-%dT%H:%M:%S%z')
+        return int(dt.timestamp() * 1000)
+    except Exception:
+        return None
+
+
+def init_db(path):
+    db = sqlite3.connect(path, check_same_thread=False)
+    if str(path) != ':memory:':
+        try:
+            db.execute('PRAGMA journal_mode=WAL')
+            db.execute('PRAGMA synchronous=NORMAL')
+        except sqlite3.DatabaseError:
+            pass
+    db.execute('''CREATE TABLE IF NOT EXISTS points (
+        server INTEGER NOT NULL,
+        x INTEGER NOT NULL,
+        y INTEGER NOT NULL,
+        category INTEGER NOT NULL,
+        subtype INTEGER NOT NULL DEFAULT -1,
+        packed INTEGER NOT NULL,
+        raw_hex TEXT NOT NULL,
+        first_seen TEXT NOT NULL,
+        last_seen TEXT NOT NULL,
+        PRIMARY KEY(server, x, y, category, subtype, raw_hex)
+    )''')
+    db.execute('''CREATE TABLE IF NOT EXISTS bosses (
+        server INTEGER NOT NULL,
+        x INTEGER NOT NULL,
+        y INTEGER NOT NULL,
+        level INTEGER,
+        category INTEGER NOT NULL,
+        config_id INTEGER,
+        status TEXT,
+        owner_uid TEXT,
+        owner_name TEXT,
+        alliance_abbr TEXT,
+        alliance_uid TEXT,
+        expires_at TEXT,
+        entity_uuid TEXT,
+        first_seen TEXT NOT NULL,
+        last_seen TEXT NOT NULL,
+        PRIMARY KEY(server, x, y, category, config_id)
+    )''')
+    cols = {r[1] for r in db.execute('PRAGMA table_info(bosses)')}
+
+    if 'boss_type' not in cols:
+        db.execute("ALTER TABLE bosses ADD COLUMN boss_type TEXT DEFAULT ''")
+
+    if 'power' not in cols:
+        db.execute("ALTER TABLE bosses ADD COLUMN power INTEGER DEFAULT 0")
+
+    if 'protect_until' not in cols:
+        db.execute("ALTER TABLE bosses ADD COLUMN protect_until TEXT DEFAULT ''")
+
+    db.execute("UPDATE bosses SET boss_type = 'Doom Elite' WHERE boss_type = 'Doom Walker'")
+    db.execute("""
+        UPDATE bosses
+        SET protect_until = strftime('%Y-%m-%d %H:%M:%S', expires_at, '-230 minutes')
+        WHERE boss_type = 'Zombie Boss'
+        AND COALESCE(protect_until, '') = ''
+        AND COALESCE(expires_at, '') != ''
+    """)
+    db.execute("CREATE INDEX IF NOT EXISTS idx_bosses_uuid ON bosses(entity_uuid)")
+    db.execute("CREATE INDEX IF NOT EXISTS idx_bosses_box ON bosses(server, x, y)")
+    db.commit()
+    return db
+
+
+def cleanup_expired_bosses(db):
+    cur = db.execute('''
+        DELETE FROM bosses
+        WHERE expires_at != ''
+        AND expires_at < strftime('%Y-%m-%d %H:%M:%S', 'now', 'localtime')
+    ''')
+    purged = cur.rowcount
+
+    if purged > 0:
+        db.commit()
+
+    return purged
+
+
+def _extract_deleted_uuids(payload):
+    uuids = []
+
+    if not isinstance(payload, dict):
+        return uuids
+
+    for key in ('uuid', 'marchUuid', 'targetUuid', 'worldMarchUuid', 'marchId', 'id'):
+        val = payload.get(key)
+
+        if val not in (None, '', 0):
+            uuids.append(str(val))
+
+
+    for key in ('uuids', 'marchUuids', 'delUuids', 'deleteUuids', 'removeUuids', 'worldMarchUuids', 'delIds', 'ids', 'list', 'marchList'):
+        arr = payload.get(key)
+
+        if isinstance(arr, list):
+            for item in arr:
+                if isinstance(item, dict):
+                    val = item.get('uuid') or item.get('marchUuid') or item.get('worldMarchUuid') or item.get('id')
+
+                    if val not in (None, '', 0):
+                        uuids.append(str(val))
+                elif item not in (None, '', 0):
+                    uuids.append(str(item))
+
+
+    for nested_key in ('data', 'march'):
+        nested = payload.get(nested_key)
+
+        if isinstance(nested, dict):
+            uuids.extend(_extract_deleted_uuids(nested))
+
+
+    if 'serverMarchArr' in payload and isinstance(payload['serverMarchArr'], list):
+        for blk in payload['serverMarchArr']:
+            if isinstance(blk, dict):
+                uuids.extend(_extract_deleted_uuids(blk))
+
+
+    return uuids
+
+
+def delete_bosses_by_uuids(db, uuids, stats, seen_bosses, log_cb=None):
+    clean_uuids = sorted({str(u) for u in uuids if u not in (None, '', 0)})
+
+    if not clean_uuids:
+        return 0
+
+    removed = 0
+
+    for i in range(0, len(clean_uuids), 400):
+        batch = clean_uuids[i:i + 400]
+        placeholders = ','.join('?' for _ in batch)
+        rows = db.execute(
+            f'SELECT server, x, y, category, config_id, entity_uuid, level, boss_type FROM bosses WHERE entity_uuid IN ({placeholders})',
+            batch
+        ).fetchall()
+
+        if not rows:
+            continue
+
+        cur = db.execute(f'DELETE FROM bosses WHERE entity_uuid IN ({placeholders})', batch)
+        removed += cur.rowcount
+
+        for srv, x, y, cat, cfg, euuid, lvl, btype in rows:
+            seen_bosses.discard((srv, x, y, cat, cfg, euuid))
+
+            if cat in (5, 22):
+                stats['killed'] += 1
+                if log_cb:
+                    lvl_s = f'Lv {lvl}' if lvl is not None else 'Lv ?'
+                    log_cb(f'[killed] Removed {lvl_s} {btype or "Boss"} at ({x}, {y})')
+
+
+    if removed > 0:
+        db.commit()
+
+    return removed
+
+
+def refresh_alive_uuids(db, uuid_strs):
+    clean_uuids = [str(u) for u in uuid_strs if u]
+
+    if not clean_uuids:
+        return 0
+
+    now = time.strftime('%Y-%m-%dT%H:%M:%S%z')
+    updated = 0
+
+    for i in range(0, len(clean_uuids), 400):
+        batch = clean_uuids[i:i + 400]
+        placeholders = ','.join('?' for _ in batch)
+        cur = db.execute(
+            f'UPDATE bosses SET last_seen = ? WHERE entity_uuid IN ({placeholders})',
+            [now] + batch
+        )
+        updated += cur.rowcount
+
+
+    return updated
+
+
+def _record_viewport_box(aoi_state, srv_id, blk):
+    lb = blk.get('leftBottom')
+    rt = blk.get('rightTop')
+
+    if not isinstance(lb, int) or not isinstance(rt, int):
+        return None
+
+    x0 = lb % 1000
+    y0 = lb // 1000
+    x1 = rt % 1000
+    y1 = rt // 1000
+
+    if x1 < x0 or y1 < y0:
+        return None
+
+    pad_x = 6 if (x1 - x0) >= 25 else (4 if (x1 - x0) >= 20 else 0)
+    pad_y = 6 if (y1 - y0) >= 25 else (4 if (y1 - y0) >= 20 else 0)
+    pad_l = 0 if x0 <= 2 else pad_x
+    pad_r = 0 if x1 >= 997 else pad_x
+    pad_b = 0 if y0 <= 2 else pad_y
+    pad_t = 0 if y1 >= 997 else pad_y
+    box = (x0 + pad_l, y0 + pad_b, x1 - pad_r, y1 - pad_t, time.monotonic())
+    pts_cnt = len(blk.get('points') or [])
+    aoi_state['last_view'] = {
+        'viewLvl': blk.get('viewLvl'),
+        'w': x1 - x0 + 1,
+        'h': y1 - y0 + 1,
+        'points': pts_cnt,
+        'tsMs': int(time.time() * 1000),
+    }
+    if pts_cnt <= 0:
+        return None
+    raw_box = (x0, y0, x1, y1)
+    visited_set = aoi_state.setdefault('visited_set', set())
+    if raw_box not in visited_set and len(visited_set) < 1500:
+        visited_set.add(raw_box)
+        aoi_state.setdefault('visited', []).append(raw_box)
+    return box
+
+
+def _mark_recent_alive(aoi_state, srv_id, uuids, now_mono):
+    recent = aoi_state.setdefault('recent_alive', {}).setdefault(srv_id, {})
+    for u in uuids:
+        if u:
+            recent[u] = now_mono
+    if len(recent) > 1000:
+        cutoff = now_mono - 5.0
+        aoi_state['recent_alive'][srv_id] = {k: ts for k, ts in recent.items() if ts >= cutoff}
+
+
+def reconcile_aoi_bosses(db, default_server, srv_id, box, uuid_set, aoi_state, stats, seen_bosses, log_cb=None):
+    if uuid_set is None or not box:
+        return 0
+
+    x0, y0, x1, y1, _ = box
+    if x1 < x0 or y1 < y0:
+        return 0
+
+    now_mono = time.monotonic()
+    recent_map = aoi_state.setdefault('recent_alive', {}).get(srv_id, {})
+    cutoff = now_mono - 5.0
+    recent_fresh = {k for k, ts in recent_map.items() if ts >= cutoff}
+    if recent_map:
+        aoi_state['recent_alive'][srv_id] = {k: ts for k, ts in recent_map.items() if ts >= cutoff}
+
+    now_ms = int(time.time() * 1000)
+    rows = db.execute(
+        "SELECT x, y, entity_uuid, last_seen FROM bosses WHERE server IN (?, ?) AND x BETWEEN ? AND ? AND y BETWEEN ? AND ? AND COALESCE(entity_uuid, '') != '' AND (category = 22 OR COALESCE(expires_at, '') != '')",
+        (srv_id, default_server, x0, x1, y0, y1)
+    ).fetchall()
+    dead_uuids = []
+
+    for x, y, euuid, last_seen in rows:
+        if euuid in uuid_set or euuid in recent_fresh:
+            continue
+
+        ls_ms = parse_iso_ts_ms(last_seen)
+        if ls_ms is not None and (now_ms - ls_ms) < 5000:
+            continue
+
+        if x0 <= x <= x1 and y0 <= y <= y1:
+            dead_uuids.append(euuid)
+
+
+    if not dead_uuids:
+        return 0
+
+    return delete_bosses_by_uuids(db, dead_uuids, stats, seen_bosses, log_cb=log_cb)
+
+
+def handle_boss_detail_payload(payload, boss_details_map):
+    if not isinstance(payload, dict):
+        return
+
+    owner_name = str(payload.get('ownerName') or '')
+    alliance_abbr = str(payload.get('allianceAbbr') or '')
+    alliance_uid = str(payload.get('allianceUid') or '')
+    is_protected = payload.get('isProtected')
+
+    if not (owner_name or alliance_uid or alliance_abbr):
+        return
+
+    if alliance_uid:
+        boss_details_map[alliance_uid] = {
+            'owner_name': owner_name,
+            'alliance_abbr': alliance_abbr,
+            'alliance_uid': alliance_uid,
+            'is_protected': is_protected
+        }
+
+
+def record_boss_or_mob(db, server, x, y, category, config_id, meta, stats, boss_details_map, seen_bosses):
+    now = time.strftime('%Y-%m-%dT%H:%M:%S%z')
+    is_boss = meta.get('is_boss', False)
+    boss_type = meta.get('type', 'Unknown')
+    level = meta.get('level')
+    power = int(meta.get('power') or 0)
+    status = meta.get('status', 'Open')
+    owner_uid = str(meta.get('owner_uid') or '')
+    owner_name = str(meta.get('owner_name') or '')
+    alliance_abbr = str(meta.get('alliance_abbr') or '')
+    alliance_uid = str(meta.get('alliance_uid') or '')
+    entity_uuid = str(meta.get('entity_uuid') or '')
+    expire_ts = meta.get('expire_ts')
+    protect_ts = meta.get('protect_ts')
+    expires_at = ''
+    protect_until = ''
+
+    if expire_ts:
+        try:
+            expires_at = datetime.datetime.fromtimestamp(expire_ts / 1000.0).strftime('%Y-%m-%d %H:%M:%S')
+        except Exception:
+            expires_at = ''
+
+
+    if protect_ts:
+        try:
+            protect_until = datetime.datetime.fromtimestamp(protect_ts / 1000.0).strftime('%Y-%m-%d %H:%M:%S')
+        except Exception:
+            protect_until = ''
+
+
+    if alliance_uid and alliance_uid in boss_details_map:
+        detail = boss_details_map[alliance_uid]
+        alliance_abbr = alliance_abbr or detail.get('alliance_abbr', '')
+
+
+    if is_boss:
+        stats['bosses'] += 1
+    else:
+        stats['mobs'] += 1
+
+
+    db.execute('''INSERT INTO bosses(
+        server, x, y, level, category, config_id, status,
+        owner_uid, owner_name, alliance_abbr, alliance_uid,
+        expires_at, protect_until, entity_uuid, first_seen, last_seen, boss_type, power)
+        VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(server, x, y, category, config_id) DO UPDATE SET
+            last_seen=excluded.last_seen,
+            level=COALESCE(excluded.level, bosses.level),
+            status=excluded.status,
+            boss_type=excluded.boss_type,
+            power=MAX(excluded.power, bosses.power),
+            expires_at=COALESCE(NULLIF(excluded.expires_at, ''), bosses.expires_at),
+            protect_until=COALESCE(NULLIF(excluded.protect_until, ''), bosses.protect_until),
+            owner_name=COALESCE(NULLIF(excluded.owner_name, ''), bosses.owner_name),
+            alliance_abbr=COALESCE(NULLIF(excluded.alliance_abbr, ''), bosses.alliance_abbr),
+            entity_uuid=COALESCE(NULLIF(excluded.entity_uuid, ''), bosses.entity_uuid)''',
+        (
+            server, x, y, level, category, config_id, status,
+            owner_uid, owner_name, alliance_abbr, alliance_uid,
+            expires_at, protect_until, entity_uuid, now, now, boss_type, power
+        )
+    )
+    seen_bosses.add((server, x, y, category, config_id, entity_uuid))
+
+
+def handle_march_item(m, db, server, stats, monster_catalog, boss_details_map, seen_bosses):
+    if not isinstance(m, dict):
+        return
+
+    monster_id = m.get('monsterId')
+
+    if not isinstance(monster_id, int) or monster_id <= 0:
+        return
+
+    packed = m.get('targetPos') or m.get('startPos')
+
+    if not isinstance(packed, int) or packed <= 0:
+        return
+
+    x = packed % 1000
+    y = packed // 1000
+    cls = classify_monster(monster_id, monster_catalog)
+    is_boss = cls['is_boss']
+
+    if cls['type'] == 'Zombie Boss':
+        cat = 22
+    elif is_boss:
+        cat = 5
+    else:
+        cat = 4
+
+
+    create_ts = m.get('createTime')
+    refresh_ts = m.get('refreshTime') or m.get('actEndTime')
+    protect_ts = None
+
+    if cls['type'] == 'Zombie Boss':
+        if isinstance(create_ts, (int, float)) and create_ts > 0:
+            protect_ts = int(create_ts) + 600_000
+        elif isinstance(refresh_ts, (int, float)) and refresh_ts > 0:
+            protect_ts = int(refresh_ts) - (240 * 60 * 1000) + 600_000
+
+
+    now_ms = int(time.time() * 1000)
+    status_code = m.get('status')
+    status_str = 'Open'
+
+    if protect_ts and protect_ts > now_ms:
+        status_str = 'Protected'
+    elif status_code == 6:
+        status_str = 'Rallying'
+
+
+    meta = {
+        'type': cls['type'],
+        'is_boss': is_boss,
+        'level': cls['level'],
+        'power': cls['power'],
+        'status': status_str,
+        'owner_uid': m.get('ownerUid', ''),
+        'owner_name': m.get('ownerName', ''),
+        'alliance_abbr': m.get('allianceAbbr', ''),
+        'alliance_uid': m.get('allianceUid', ''),
+        'expire_ts': refresh_ts,
+        'protect_ts': protect_ts,
+        'entity_uuid': m.get('uuid', '')
+    }
+    record_boss_or_mob(db, server, x, y, cat, monster_id, meta, stats, boss_details_map, seen_bosses)
+
+
+def handle_world_points(blobs, db, server, stats, monster_catalog, boss_details_map, seen_bosses):
+    now = time.strftime('%Y-%m-%dT%H:%M:%S%z')
+    stats['blocks'] += 1
+
+    for blob in blobs:
+        if not isinstance(blob, (bytes, bytearray)):
+            continue
+
+        try:
+            d = fields(blob)
+        except ValueError:
+            continue
+
+        packed = first_int(d, 1)
+        category = first_int(d, 2)
+
+        if packed is None or category is None:
+            continue
+
+        x = packed % 1000
+        y = packed // 1000
+        subtype = -1
+        entity_uuid = first_int(d, 100)
+
+        if category == 7:
+            nested = d.get(6, [None])[0]
+
+            if isinstance(nested, bytes):
+                try:
+                    subtype = first_int(fields(nested), 1) or -1
+                except ValueError:
+                    pass
+        elif category == 17:
+            nested = d.get(10, [None])[0]
+
+            if isinstance(nested, bytes):
+                try:
+                    sub_d = fields(nested)
+                    owner_bytes = sub_d.get(1, [b''])[0]
+                    owner_uid = owner_bytes.decode(errors='replace') if isinstance(owner_bytes, bytes) else str(owner_bytes)
+                    config_id = first_int(sub_d, 2)
+                    expire_ts = first_int(sub_d, 8)
+                    auid_bytes = sub_d.get(9, [b''])[0]
+                    alliance_uid = auid_bytes.decode(errors='replace') if isinstance(auid_bytes, bytes) else str(auid_bytes)
+                    status_flag = first_int(sub_d, 10)
+                    meta = {
+                        'type': 'Plunder Task',
+                        'is_boss': False,
+                        'level': None,
+                        'power': 0,
+                        'status': 'Protected' if status_flag == 1 else 'Open',
+                        'owner_uid': owner_uid,
+                        'alliance_uid': alliance_uid,
+                        'expire_ts': expire_ts,
+                        'entity_uuid': entity_uuid
+                    }
+                    record_boss_or_mob(db, server, x, y, 17, config_id, meta, stats, boss_details_map, seen_bosses)
+                except ValueError:
+                    pass
+        elif category in (4, 5, 22):
+            for fkey in (4, 5, 8, 9, 10, 11, 12, 13, 14, 15):
+                nested = d.get(fkey, [None])[0]
+
+                if isinstance(nested, bytes):
+                    try:
+                        sub_d = fields(nested)
+                        cfg = first_int(sub_d, 2) or first_int(sub_d, 1)
+
+                        if isinstance(cfg, int) and cfg in monster_catalog:
+                            cls = classify_monster(cfg, monster_catalog)
+                            meta = {
+                                'type': cls['type'],
+                                'is_boss': cls['is_boss'],
+                                'level': cls['level'],
+                                'power': cls['power'],
+                                'status': 'Open',
+                                'entity_uuid': entity_uuid
+                            }
+                            record_boss_or_mob(db, server, x, y, category, cfg, meta, stats, boss_details_map, seen_bosses)
+                            break
+                    except ValueError:
+                        pass
+
+
+        stats['points'] += 1
+        db.execute('''INSERT INTO points(server, x, y, category, subtype, packed, raw_hex, first_seen, last_seen)
+            VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(server, x, y, category, subtype, raw_hex) DO UPDATE SET last_seen=excluded.last_seen''',
+            (server, x, y, category, subtype, packed, bytes(blob).hex(), now, now)
+        )
+
+
+    db.commit()
+
+
+def process_sfs_packet(obj, db, server, stats, monster_catalog, boss_details_map, seen_bosses, aoi_state, log_cb=None):
+    if not isinstance(obj, dict):
+        return
+
+    inner = obj.get('p')
+
+    if not isinstance(inner, dict):
+        return
+
+    cmd = inner.get('c')
+    payload = inner.get('p')
+
+    if not isinstance(payload, dict):
+        return
+
+    if cmd == 'monster.invasion.boss.detail':
+        handle_boss_detail_payload(payload, boss_details_map)
+        return
+
+    is_del_cmd = (
+        cmd in ('push.world.march.del', 'push.running.boss.del')
+        or (
+            isinstance(cmd, str)
+            and cmd.startswith('push.')
+            and ('march' in cmd or 'boss' in cmd)
+            and (cmd.endswith('.del') or cmd.endswith('.remove'))
+        )
+    )
+    if is_del_cmd:
+        del_uuids = _extract_deleted_uuids(payload)
+        delete_bosses_by_uuids(db, del_uuids, stats, seen_bosses, log_cb=log_cb)
+        return
+
+    changed = False
+
+    now_mono = time.monotonic()
+
+    if 'serverPointArr' in payload and isinstance(payload['serverPointArr'], list):
+        for blk in payload['serverPointArr']:
+            if isinstance(blk, dict) and 'points' in blk:
+                handle_world_points(blk['points'], db, server, stats, monster_catalog, boss_details_map, seen_bosses)
+                blk_srv = blk.get('serverId') or server
+                box = _record_viewport_box(aoi_state, blk_srv, blk)
+                if box is not None:
+                    pending_u = aoi_state.get('pending_uuids', {}).get(blk_srv)
+                    if pending_u and (now_mono - pending_u[1]) <= 2.0:
+                        aoi_state['pending_uuids'].pop(blk_srv, None)
+                        reconcile_aoi_bosses(db, server, blk_srv, box, pending_u[0], aoi_state, stats, seen_bosses, log_cb=log_cb)
+                    else:
+                        aoi_state.setdefault('pending_box', {})[blk_srv] = (box, now_mono)
+                changed = True
+
+
+    if 'serverMarchArr' in payload and isinstance(payload['serverMarchArr'], list):
+        stats['march_blocks'] += 1
+
+        for blk in payload['serverMarchArr']:
+            if not isinstance(blk, dict):
+                continue
+
+            blk_srv = blk.get('serverId') or server
+            march_uuids = set()
+
+            if 'marchInfos' in blk:
+                for m in blk['marchInfos']:
+                    handle_march_item(m, db, server, stats, monster_catalog, boss_details_map, seen_bosses)
+                    if isinstance(m, dict) and m.get('uuid') not in (None, '', 0):
+                        march_uuids.add(str(m['uuid']))
+                    changed = True
+
+                if march_uuids:
+                    _mark_recent_alive(aoi_state, blk_srv, march_uuids, now_mono)
+
+
+            if 'uuidSet' in blk and isinstance(blk['uuidSet'], list):
+                uuid_strs = {str(u) for u in blk['uuidSet'] if u not in (None, '', 0)}
+                all_alive = uuid_strs | march_uuids
+                _mark_recent_alive(aoi_state, blk_srv, all_alive, now_mono)
+
+                if refresh_alive_uuids(db, all_alive) > 0:
+                    changed = True
+
+                pending_b = aoi_state.get('pending_box', {}).get(blk_srv)
+                if pending_b and (now_mono - pending_b[1]) <= 2.0:
+                    aoi_state['pending_box'].pop(blk_srv, None)
+                    reconcile_aoi_bosses(db, server, blk_srv, pending_b[0], all_alive, aoi_state, stats, seen_bosses, log_cb=log_cb)
+                else:
+                    aoi_state.setdefault('pending_uuids', {})[blk_srv] = (all_alive, now_mono)
+
+
+    if 'marchInfos' in payload and isinstance(payload['marchInfos'], list):
+        stats['march_blocks'] += 1
+
+        for m in payload['marchInfos']:
+            handle_march_item(m, db, server, stats, monster_catalog, boss_details_map, seen_bosses)
+            changed = True
+
+
+    if 'monsterId' in payload:
+        handle_march_item(payload, db, server, stats, monster_catalog, boss_details_map, seen_bosses)
+        changed = True
+
+    if changed:
+        db.commit()
+
+
+def _is_valid_sfs_header(buf, i):
+    if i + 4 >= len(buf):
+        return False
+
+    hdr = buf[i]
+
+    if hdr not in (0x80, 0x88, 0xa0, 0xa8, 0xb0, 0xb8):
+        return False
+
+    len_sz = 4 if (hdr & 0x08) else 2
+    zstd_flag = (hdr & 0x30) == 0x30
+    extra = 4 if zstd_flag else 0
+
+    if i + 1 + len_sz + extra + 4 > len(buf):
+        return True
+
+    pkt_len = struct.unpack_from('>I' if len_sz == 4 else '>H', buf, i + 1)[0]
+
+    if pkt_len <= 0 or pkt_len > 10485760:
+        return False
+
+    body_start = i + 1 + len_sz + extra
+
+    if zstd_flag:
+        uncomp_len = struct.unpack_from('>I', buf, i + 1 + len_sz)[0]
+        return 0 < uncomp_len <= 52428800 and buf[body_start:body_start + 4] == ZSTD_MAGIC
+
+    if hdr in (0x80, 0x88):
+        return buf[body_start] == 0x12
+
+    return True
+
+
+def process_sfs_stream(buf, db, server, stats, monster_catalog, boss_details_map, seen_bosses, dctx, aoi_state, error_cb=None):
+    while len(buf) >= 5:
+        if not _is_valid_sfs_header(buf, 0):
+            found = -1
+
+            for pos in range(1, len(buf) - 4):
+                if _is_valid_sfs_header(buf, pos):
+                    found = pos
+                    break
+
+
+            if found > 0:
+                del buf[:found]
+                continue
+            else:
+                if len(buf) > 16:
+                    del buf[:-16]
+
+                break
+
+
+        hdr = buf[0]
+        len_sz = 4 if (hdr & 0x08) else 2
+        zstd_flag = (hdr & 0x30) == 0x30
+        zlib_flag = (hdr & 0x30) == 0x20
+        extra = 4 if zstd_flag else 0
+        hdr_total = 1 + len_sz + extra
+
+        if len(buf) < hdr_total:
+            break
+
+        pkt_len = struct.unpack_from('>I' if len_sz == 4 else '>H', buf, 1)[0]
+
+        if pkt_len <= 0 or pkt_len > 10485760:
+            del buf[:1]
+            continue
+
+        total_len = hdr_total + pkt_len
+
+        if len(buf) < total_len:
+            break
+
+        raw_body = bytes(buf[hdr_total:total_len])
+        uncomp_len = struct.unpack_from('>I', buf, 1 + len_sz)[0] if zstd_flag else 0
+        del buf[:total_len]
+        body = None
+
+        if zstd_flag:
+            max_out = max(uncomp_len + 4096, 20971520)
+            body = decompress_zstd_chunk(raw_body, max_size=max_out, dctx=dctx)
+            if body is None:
+                stats['zstd_errors'] += 1
+                if error_cb and stats['zstd_errors'] <= 5:
+                    error_cb(f'[zstd] decompress failed (hdr=0x{hdr:02x}, len={pkt_len})')
+        elif zlib_flag:
+            try:
+                body = zlib.decompress(raw_body)
+            except Exception:
+                body = None
+        else:
+            body = raw_body
+
+        if body:
+            try:
+                obj, _ = sfs_read(body, 0)
+                process_sfs_packet(obj, db, server, stats, monster_catalog, boss_details_map, seen_bosses, aoi_state, log_cb=error_cb)
+            except Exception as exc:
+                stats['pkt_errors'] += 1
+                if error_cb and stats['pkt_errors'] <= 5:
+                    error_cb(f'[packet error] {type(exc).__name__}: {exc}')
+
+
+    return buf
+
+
+def find_tshark():
+    found = shutil.which('tshark') or shutil.which('tshark.exe')
+
+    if found:
+        return found
+
+    if IS_WINDOWS:
+        win_candidates = [
+            pathlib.Path(os.environ.get('ProgramFiles', r'C:\Program Files')) / 'Wireshark' / 'tshark.exe',
+            pathlib.Path(os.environ.get('ProgramW6432', r'C:\Program Files')) / 'Wireshark' / 'tshark.exe',
+            pathlib.Path(os.environ.get('ProgramFiles(x86)', r'C:\Program Files (x86)')) / 'Wireshark' / 'tshark.exe',
+        ]
+
+        for cand in win_candidates:
+            if cand.exists():
+                return str(cand)
+
+
+    raise RuntimeError(
+        'tshark not found. Install Wireshark/tshark (with Npcap on Windows) and ensure it is in PATH.'
+    )
+
+
+def list_tshark_interfaces(tshark_bin):
+    res = subprocess.run(
+        [tshark_bin, '-D'],
+        capture_output=True,
+        text=True,
+        encoding='utf-8',
+        errors='replace',
+        check=True
+    )
+    return res.stdout.splitlines()
+
+
+def _run_powershell(script_body):
+    ps_cmd = [
+        'powershell', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command',
+        f"[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; {script_body}"
+    ]
+    return subprocess.run(
+        ps_cmd,
+        capture_output=True,
+        text=True,
+        encoding='utf-8',
+        errors='replace',
+        check=True
+    )
+
+
+def _split_host_port(addr):
+    match = re.search(r'^\[([^\]]+)\]:(\d+)$|^([^:]+):(\d+)$', addr.strip())
+
+    if not match:
+        return None, None
+
+    return (match.group(1) or match.group(3)).strip(), int(match.group(2) or match.group(4))
+
+
+def _discover_windows_endpoints():
+    candidates = []
+
+    try:
+        ps_script = (
+            "$pids = @(Get-Process -ErrorAction SilentlyContinue | "
+            "Where-Object { $_.ProcessName -match 'LastWar' } | "
+            "Select-Object -ExpandProperty Id); "
+            "if ($pids.Count -gt 0) { "
+            "Get-NetTCPConnection -State Established -ErrorAction SilentlyContinue | "
+            "Where-Object { $pids -contains $_.OwningProcess } | "
+            "ForEach-Object { \"$($_.RemoteAddress)`t$($_.RemotePort)\" } "
+            "}"
+        )
+        res = _run_powershell(ps_script)
+
+        for line in res.stdout.splitlines():
+            parts = line.strip().split('\t')
+
+            if len(parts) < 2:
+                continue
+
+            host = parts[0].strip()
+
+            try:
+                peer_port = int(parts[1].strip())
+
+                if ipaddress.ip_address(host).is_global:
+                    candidates.append((host, peer_port))
+            except ValueError:
+                continue
+    except Exception:
+        candidates = []
+
+
+    if not candidates:
+        pids = set()
+
+        try:
+            tl = subprocess.run(
+                ['tasklist', '/FO', 'CSV', '/NH'],
+                capture_output=True,
+                text=True,
+                encoding='utf-8',
+                errors='replace',
+                check=True
+            )
+            for row in csv.reader(tl.stdout.splitlines()):
+                if len(row) >= 2 and 'lastwar' in row[0].lower():
+                    pids.add(row[1].strip())
+        except Exception:
+            pids = set()
+
+
+        if pids:
+            try:
+                ns = subprocess.run(
+                    ['netstat', '-ano', '-p', 'tcp'],
+                    capture_output=True,
+                    text=True,
+                    encoding='utf-8',
+                    errors='replace',
+                    check=True
+                )
+                for line in ns.stdout.splitlines():
+                    cols = line.split()
+
+                    if len(cols) < 5 or cols[0].upper() != 'TCP' or cols[-1].strip() not in pids:
+                        continue
+
+                    host, peer_port = _split_host_port(cols[2])
+
+                    if not host:
+                        continue
+
+                    try:
+                        if ipaddress.ip_address(host).is_global:
+                            candidates.append((host, peer_port))
+                    except ValueError:
+                        continue
+            except Exception:
+                pass
+
+
+    return candidates
+
+
+def _discover_linux_endpoints():
+    result = subprocess.run(
+        ['ss', '-H', '-tnp', 'state', 'established'],
+        capture_output=True,
+        text=True,
+        check=True
+    )
+    candidates = []
+
+    for line in result.stdout.splitlines():
+        if 'LastWar.exe' not in line and 'wineserver' not in line:
+            continue
+
+        columns = line.split()
+
+        if len(columns) < 4:
+            continue
+
+        peer = columns[3]
+        match = re.search(r'\]:(\d+)$|:(\d+)$', peer)
+
+        if not match:
+            continue
+
+        peer_port = int(match.group(1) or match.group(2))
+        host = peer.rsplit(':', 1)[0].strip('[]')
+
+        try:
+            if ipaddress.ip_address(host).is_global:
+                candidates.append((host, peer_port))
+        except ValueError:
+            continue
+
+
+    return candidates
+
+
+def _select_game_endpoint(candidates, port=None):
+    if port is not None:
+        preferred = [c for c in candidates if c[1] == port]
+
+        if not preferred:
+            alt = [c for c in candidates if 12000 <= c[1] <= 13999]
+            hint = f" (found SFS port {alt[0][1]})" if alt else ""
+            raise RuntimeError(f'No LastWar connection on port {port}{hint}. Active: {candidates}')
+
+        return preferred[0]
+
+    for cand in candidates:
+        if cand[1] == 12241:
+            return cand
+
+
+    sfs = [c for c in candidates if 12000 <= c[1] <= 13999]
+
+    if sfs:
+        for cand in sfs:
+            if cand[0].startswith('166.117.'):
+                return cand
+
+
+        return sfs[0]
+
+    other = [c for c in candidates if c[1] not in (80, 443, 10012)]
+
+    if other:
+        return other[0]
+
+    raise RuntimeError(f'LastWar found, but no SFS gameplay port detected. Active: {candidates}')
+
+
+def discover_game_endpoint(port=None):
+    candidates = _discover_windows_endpoints() if IS_WINDOWS else _discover_linux_endpoints()
+
+    if not candidates:
+        raise RuntimeError('No active LastWar.exe game connection found yet.')
+
+    return _select_game_endpoint(candidates, port=port)
+
+
+def primary_interface(host, tshark_bin):
+    if not IS_WINDOWS:
+        result = subprocess.run(
+            ['ip', '-o', 'route', 'get', host],
+            capture_output=True,
+            text=True,
+            check=True
+        )
+        parts = result.stdout.split()
+
+        if 'dev' in parts:
+            return parts[parts.index('dev') + 1]
+
+        raise RuntimeError('Cannot detect Linux active interface via ip route')
+
+    iface_guid = ''
+    iface_alias = ''
+
+    try:
+        ps_script = (
+            f"$r = Find-NetRoute -RemoteIPAddress '{host}' -ErrorAction SilentlyContinue | "
+            "Where-Object { $_.InterfaceIndex } | Select-Object -First 1; "
+            "if ($r) { "
+            "$a = Get-NetAdapter -InterfaceIndex $r.InterfaceIndex -ErrorAction SilentlyContinue | Select-Object -First 1; "
+            "\"$($r.InterfaceAlias)`t$($a.InterfaceGuid)\" "
+            "}"
+        )
+        res = _run_powershell(ps_script)
+
+        for line in res.stdout.splitlines():
+            if '\t' in line:
+                alias, guid = line.split('\t', 1)
+                iface_alias = alias.strip()
+                iface_guid = guid.strip().strip('{}').upper()
+                break
+    except Exception:
+        pass
+
+
+    tshark_lines = list_tshark_interfaces(tshark_bin)
+
+    if iface_guid:
+        for line in tshark_lines:
+            if iface_guid in line.upper():
+                match = re.match(r'^\s*(\d+)\.\s+', line)
+
+                if match:
+                    return match.group(1)
+
+
+    if iface_alias:
+        for line in tshark_lines:
+            if f'({iface_alias})' in line:
+                match = re.match(r'^\s*(\d+)\.\s+', line)
+
+                if match:
+                    return match.group(1)
+
+
+        return iface_alias
+
+    raise RuntimeError('Cannot auto-detect Windows capture interface; select one in the UI.')
+
+
+def default_output_path():
+    if IS_WINDOWS:
+        return pathlib.Path(__file__).resolve().parent / 'scanner-output'
+
+    return _real_user_home() / 'games' / 'lastwar-captures' / 'scanner-output'
+
+
+def fix_output_permissions(output_dir):
+    if IS_WINDOWS or pwd is None:
+        return
+
+    sudo_user = os.environ.get('SUDO_USER')
+
+    if sudo_user and sudo_user != 'root':
+        try:
+            pw = pwd.getpwnam(sudo_user)
+            uid, gid = pw.pw_uid, pw.pw_gid
+
+            for root, dirs, files in os.walk(output_dir):
+                for d in dirs:
+                    os.chown(os.path.join(root, d), uid, gid)
+
+                for f in files:
+                    os.chown(os.path.join(root, f), uid, gid)
+
+
+            os.chown(output_dir, uid, gid)
+        except (KeyError, OSError):
+            pass
+
+
+class ScannerController:
+    """Thread-safe capture & SQLite coordinator powering the Web UI."""
+
+    def __init__(self, args):
+        self.args = args
+        self.output = args.output
+        self.output.mkdir(parents=True, exist_ok=True)
+        self.db_lock = threading.Lock()
+        self.db = init_db(self.output / 'map.sqlite3')
+
+        if args.clear_db:
+            with self.db_lock:
+                self.db.execute('DELETE FROM points')
+                self.db.execute('DELETE FROM bosses')
+                self.db.commit()
+        else:
+            with self.db_lock:
+                cleanup_expired_bosses(self.db)
+
+
+        self.monster_catalog = load_monster_catalog(self.output)
+        self.stats = Counter()
+        self.boss_details_map = {}
+        self.seen_bosses = set()
+        self.aoi_state = {'boxes': {}, 'uuid_set': {}, 'uuid_ts': {}}
+        self.dctx = zstd.ZstdDecompressor() if zstd is not None else None
+        self.session_start = time.strftime('%Y-%m-%dT%H:%M:%S%z')
+        self.logs = deque(maxlen=80)
+        self.status = 'Starting'
+        self.last_error = ''
+        self.active_host = args.host or ''
+        self.active_port = args.port
+        self.active_interface = args.interface or ''
+        self.manual_interface = args.interface
+        self.manual_host = args.host
+        self.manual_port = args.port
+        self.interfaces = []
+        self.tshark_bin = None
+        self._stop_event = threading.Event()
+        self._last_cleanup = time.monotonic()
+        self._restart_event = threading.Event()
+        self._proc = None
+        self._worker = None
+
+        try:
+            self.tshark_bin = find_tshark()
+            self.interfaces = list_tshark_interfaces(self.tshark_bin)
+        except Exception as exc:
+            self.last_error = str(exc)
+            self.status = 'Missing tshark'
+            self.logs.append(f'[ERROR] {exc}')
+
+
+    def add_log(self, msg):
+        ts = time.strftime('%H:%M:%S')
+        self.logs.append(f'[{ts}] {msg}')
+
+
+    def start(self):
+        if self.args.ui_only:
+            self.status = 'History Only'
+            return
+
+        if not self.tshark_bin:
+            return
+
+        self._worker = threading.Thread(target=self._run_loop, daemon=True)
+        self._worker.start()
+
+
+    def stop(self):
+        self._stop_event.set()
+        self._restart_event.set()
+
+        if self._proc is not None:
+            try:
+                self._proc.terminate()
+            except Exception:
+                pass
+
+
+        with self.db_lock:
+            self.export_csv_files()
+            self.db.close()
+
+
+        fix_output_permissions(self.output)
+
+
+    def trigger_restart(self, interface=None):
+        if interface is not None:
+            self.manual_interface = interface or None
+
+        self._restart_event.set()
+
+        if self._proc is not None:
+            try:
+                self._proc.terminate()
+            except Exception:
+                pass
+
+
+    def clear_database(self):
+        with self.db_lock:
+            self.db.execute('DELETE FROM points')
+            self.db.execute('DELETE FROM bosses')
+            self.db.commit()
+            self.seen_bosses.clear()
+            self.stats.clear()
+            self.aoi_state = {'boxes': {}, 'uuid_set': {}, 'uuid_ts': {}, 'visited': [], 'visited_set': set()}
+            self.session_start = time.strftime('%Y-%m-%dT%H:%M:%S%z')
+
+
+        self.add_log('Database cleared.')
+
+
+    def export_csv_files(self):
+        boss_cols = [
+            'server', 'x', 'y', 'level', 'boss_type', 'power', 'category', 'config_id',
+            'status', 'owner_uid', 'owner_name', 'alliance_abbr',
+            'alliance_uid', 'protect_until', 'expires_at', 'entity_uuid', 'first_seen', 'last_seen'
+        ]
+        query = 'SELECT ' + ','.join(boss_cols) + ' FROM bosses WHERE category IN (5, 22) ORDER BY level DESC, last_seen DESC'
+        rows = self.db.execute(query).fetchall()
+        out_path = self.output / 'zombie_bosses.csv'
+
+        with out_path.open('w', newline='', encoding='utf-8-sig') as f:
+            writer = csv.writer(f)
+            writer.writerow(boss_cols)
+            writer.writerows(rows)
+
+
+        return out_path
+
+
+    _MODE_WHERE = {
+        'zombie': 'category = 22',
+        'world': "category = 5 AND boss_type != 'Doom Elite'",
+        'bosses': 'category IN (5, 22)',
+        'all': 'category IN (4, 5, 22)',
+    }
+
+    def build_csv_string(self, only_zombie_bosses=False, mode=None):
+        buf = io.StringIO()
+        writer = csv.writer(buf)
+        cols = [
+            'level', 'boss_type', 'x', 'y', 'status', 'protect_until', 'expires_at',
+            'power', 'config_id', 'owner_name', 'alliance_abbr', 'last_seen'
+        ]
+        if mode in self._MODE_WHERE:
+            where_expr = self._MODE_WHERE[mode]
+        else:
+            where_expr = self._MODE_WHERE['zombie' if only_zombie_bosses else 'bosses']
+
+        with self.db_lock:
+            rows = self.db.execute(
+                'SELECT ' + ','.join(cols) + f' FROM bosses WHERE {where_expr} ORDER BY level DESC, y ASC, x ASC'
+            ).fetchall()
+
+
+        writer.writerow(cols)
+        writer.writerows(rows)
+        return '\ufeff' + buf.getvalue()
+
+
+    def get_state_json(self, mode='all'):
+        cat_clause = self._MODE_WHERE.get(mode, self._MODE_WHERE['all'])
+
+        now_mono = time.monotonic()
+        with self.db_lock:
+            if now_mono - self._last_cleanup >= 15.0:
+                cleanup_expired_bosses(self.db)
+                self._last_cleanup = now_mono
+            rows = self.db.execute(f'''
+                SELECT level, boss_type, category, x, y, status, power, config_id,
+                       owner_name, alliance_abbr, protect_until, expires_at, last_seen, entity_uuid
+                FROM bosses
+                WHERE {cat_clause}
+                ORDER BY level DESC, y ASC, x ASC
+            ''').fetchall()
+            scanned_boxes = list(self.aoi_state.get('visited', []))
+            zoom_info = self.aoi_state.get('last_view')
+
+
+        items = []
+
+        for lvl, btype, cat, x, y, st, pw, cfg, owner, abbr, prot, exp, lseen, euuid in rows:
+            items.append({
+                'level': lvl,
+                'type': btype or 'Boss',
+                'category': cat,
+                'x': x,
+                'y': y,
+                'status': st or 'Open',
+                'power': pw or 0,
+                'configId': cfg,
+                'finder': f'[{abbr}] {owner}' if (abbr and owner) else (owner or ''),
+                'protectUntilMs': parse_local_ts_ms(prot),
+                'expiresAtMs': parse_local_ts_ms(exp),
+                'expiresAt': exp or '',
+                'lastSeenMs': parse_iso_ts_ms(lseen),
+                'uuid': euuid or ''
+            })
+
+
+        return {
+            'os': 'Windows' if IS_WINDOWS else 'Ubuntu/Linux',
+            'status': self.status,
+            'error': self.last_error,
+            'host': self.active_host,
+            'port': self.active_port,
+            'interface': self.active_interface,
+            'interfaces': self.interfaces,
+            'catalogCount': len(self.monster_catalog),
+            'serverTimeMs': int(time.time() * 1000),
+            'sessionStartMs': parse_iso_ts_ms(self.session_start),
+            'stats': {
+                'rawLines': self.stats['raw_lines'],
+                'blocks': self.stats['blocks'],
+                'marchBlocks': self.stats['march_blocks'],
+                'killed': self.stats['killed'],
+            },
+            'logs': list(self.logs),
+            'scannedBoxes': scanned_boxes,
+            'zoomInfo': zoom_info,
+            'bosses': items
+        }
+
+
+    def _run_loop(self):
+        while not self._stop_event.is_set():
+            self._restart_event.clear()
+
+            if self.args.pcap:
+                self.status = 'Reading PCAP'
+                cmd = [
+                    self.tshark_bin, '-r', str(self.args.pcap),
+                    '-T', 'fields', '-e', 'ip.src', '-e', 'tcp.payload'
+                ]
+                self._capture_once(cmd)
+                self.status = 'PCAP Complete'
+
+                while not self._stop_event.is_set() and not self._restart_event.is_set():
+                    time.sleep(0.5)
+
+
+                continue
+
+            try:
+                if not self.manual_host:
+                    host, port = discover_game_endpoint(self.manual_port)
+                else:
+                    host = self.manual_host
+                    port = self.manual_port
+
+                    if not port:
+                        try:
+                            _, port = discover_game_endpoint(None)
+                        except Exception:
+                            port = 12241
+
+
+                iface = self.manual_interface or primary_interface(host, self.tshark_bin)
+                self.active_host = host
+                self.active_port = port
+                self.active_interface = iface
+                self.last_error = ''
+                self.status = 'Live'
+                cmd = [
+                    self.tshark_bin, '-l', '-n', '-i', str(iface),
+                    '-f', f'src host {host} and tcp src port {port}',
+                    '-T', 'fields', '-e', 'ip.src', '-e', 'tcp.payload'
+                ]
+                self.add_log(f'Starting capture: {" ".join(cmd)}')
+                self._capture_once(cmd)
+            except Exception as exc:
+                self.status = 'Waiting for game'
+                self.last_error = str(exc)
+                self.add_log(f'[WAIT] {exc}')
+
+
+            if not self._stop_event.is_set() and not self._restart_event.is_set():
+                self._restart_event.wait(timeout=3.0)
+
+
+    def _decode_tshark_line(self, line):
+        line = line.strip()
+        if not line:
+            return None
+
+        parts = line.split('\t')
+        if len(parts) < 2:
+            return None
+
+        src_ip = parts[0].strip()
+        if self.active_host and src_ip != self.active_host:
+            return None
+
+        payload_hex = parts[-1].replace(':', '')
+        if not payload_hex:
+            return None
+
+        try:
+            return bytes.fromhex(payload_hex)
+        except ValueError:
+            return None
+
+
+    def _capture_once(self, cmd):
+        stream_buffer = bytearray()
+
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding='utf-8',
+                errors='replace',
+                bufsize=1
+            )
+            self._proc = proc
+            line_queue = queue.Queue()
+
+            def _read_err():
+                try:
+                    for err_line in proc.stderr:
+                        txt = err_line.strip()
+
+                        if txt:
+                            self.add_log(f'[tshark] {txt}')
+
+                            if 'permission' in txt.lower() or 'denied' in txt.lower() or 'error' in txt.lower() or 'could not' in txt.lower():
+                                self.last_error = txt
+                except Exception:
+                    pass
+
+            def _read_out():
+                try:
+                    for raw_line in proc.stdout:
+                        line_queue.put(raw_line)
+                except Exception:
+                    pass
+                finally:
+                    line_queue.put(None)
+
+            threading.Thread(target=_read_err, daemon=True).start()
+            threading.Thread(target=_read_out, daemon=True).start()
+
+            eof_reached = False
+            while not eof_reached and not self._stop_event.is_set() and not self._restart_event.is_set():
+                try:
+                    first_item = line_queue.get(timeout=0.2)
+                except queue.Empty:
+                    continue
+
+                if first_item is None:
+                    break
+
+                batch_added = False
+                chunk = self._decode_tshark_line(first_item)
+                if chunk:
+                    self.stats['raw_lines'] += 1
+                    stream_buffer.extend(chunk)
+                    batch_added = True
+
+                for _ in range(31):
+                    try:
+                        extra_item = line_queue.get_nowait()
+                    except queue.Empty:
+                        break
+
+                    if extra_item is None:
+                        eof_reached = True
+                        break
+
+                    extra_chunk = self._decode_tshark_line(extra_item)
+                    if extra_chunk:
+                        self.stats['raw_lines'] += 1
+                        stream_buffer.extend(extra_chunk)
+                        batch_added = True
+
+                if batch_added:
+                    with self.db_lock:
+                        stream_buffer = process_sfs_stream(
+                            stream_buffer, self.db, self.args.server, self.stats,
+                            self.monster_catalog, self.boss_details_map, self.seen_bosses,
+                            self.dctx, self.aoi_state, error_cb=self.add_log
+                        )
+
+
+            proc.wait()
+
+            if stream_buffer:
+                with self.db_lock:
+                    process_sfs_stream(
+                        stream_buffer, self.db, self.args.server, self.stats,
+                        self.monster_catalog, self.boss_details_map, self.seen_bosses,
+                        self.dctx, self.aoi_state, error_cb=self.add_log
+                    )
+        finally:
+            self._proc = None
+
+
+HTML_PAGE = r"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Last War Boss Radar</title>
+<style>
+  :root {
+    --bg: #0b101b;
+    --panel: #131b2b;
+    --panel2: #192338;
+    --border: #273552;
+    --text: #e2e8f0;
+    --muted: #8b9bb8;
+    --green: #22c55e;
+    --green-bg: rgba(34, 197, 94, 0.16);
+    --amber: #f59e0b;
+    --amber-bg: rgba(245, 158, 11, 0.16);
+    --blue: #38bdf8;
+    --blue-bg: rgba(56, 189, 248, 0.16);
+    --red: #ef4444;
+    --red-bg: rgba(239, 68, 68, 0.16);
+    --accent: #6366f1;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    font-size: 14px;
+  }
+  .wrap { max-width: 1440px; margin: 0 auto; padding: 14px 18px; }
+  .topbar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 12px;
+    align-items: center;
+    justify-content: space-between;
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 12px 16px;
+    margin-bottom: 12px;
+  }
+  .title-group { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .title { font-size: 18px; font-weight: 700; letter-spacing: 0.2px; }
+  .badge {
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 3px 10px; border-radius: 999px; font-size: 12px; font-weight: 600;
+    background: var(--panel2); border: 1px solid var(--border);
+  }
+  .badge.live { color: var(--green); background: var(--green-bg); border-color: rgba(34,197,94,.4); }
+  .badge.wait { color: var(--amber); background: var(--amber-bg); border-color: rgba(245,158,11,.4); }
+  .badge.err { color: var(--red); background: var(--red-bg); border-color: rgba(239,68,68,.4); }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: currentColor; }
+  .actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  select, input[type="number"], input[type="text"], button {
+    background: var(--panel2); color: var(--text); border: 1px solid var(--border);
+    border-radius: 6px; padding: 6px 10px; font-size: 13px;
+  }
+  button { cursor: pointer; font-weight: 600; transition: 0.15s; }
+  button:hover { border-color: var(--blue); }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  button.danger { color: #fca5a5; border-color: rgba(239,68,68,.4); }
+  .stats-row {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+    gap: 10px; margin-bottom: 12px;
+  }
+  .stat-card {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 10px 14px;
+  }
+  .stat-label { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: .5px; }
+  .stat-val { font-size: 20px; font-weight: 700; margin-top: 2px; }
+  .filters {
+    display: flex; flex-wrap: wrap; gap: 10px; align-items: center;
+    background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
+    padding: 10px 14px; margin-bottom: 12px;
+  }
+  .tab-group { display: inline-flex; background: var(--bg); padding: 3px; border-radius: 7px; border: 1px solid var(--border); }
+  .tab { border: none; background: transparent; color: var(--muted); padding: 5px 11px; border-radius: 5px; font-size: 12px; }
+  .tab.active { background: var(--accent); color: #fff; }
+  .chip { display: inline-flex; align-items: center; gap: 5px; cursor: pointer; font-size: 13px; user-select: none; }
+  .alert-err {
+    background: var(--red-bg); border: 1px solid rgba(239,68,68,.5); color: #fecaca;
+    padding: 10px 14px; border-radius: 8px; margin-bottom: 12px; display: none;
+  }
+  .main-grid {
+    display: grid; grid-template-columns: 380px minmax(0, 1fr); gap: 12px; align-items: start;
+  }
+  .main-grid.map-hidden { grid-template-columns: 1fr; }
+  .main-grid.map-hidden .map-panel { display: none; }
+  @media (max-width: 1120px) {
+    .main-grid { grid-template-columns: 1fr; }
+    .map-panel { position: static !important; }
+  }
+  .map-panel {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
+    padding: 12px; position: sticky; top: 12px;
+  }
+  .map-head {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px;
+  }
+  .map-title { font-weight: 700; font-size: 14px; }
+  .map-controls {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: 8px; font-size: 12px;
+  }
+  .map-canvas-wrap {
+    position: relative; width: 100%; aspect-ratio: 1 / 1; background: #070b14;
+    border: 1px solid var(--border); border-radius: 8px; overflow: hidden;
+  }
+  #minimap {
+    width: 100%; height: 100%; display: block; cursor: crosshair; touch-action: none;
+  }
+  .map-cursor {
+    position: absolute; left: 8px; bottom: 8px; background: rgba(11,16,27,.82);
+    border: 1px solid var(--border); border-radius: 5px; padding: 2px 7px;
+    font-size: 11px; color: var(--text); pointer-events: none;
+  }
+  .map-tip {
+    position: absolute; display: none; pointer-events: none; z-index: 10;
+    background: rgba(11,16,27,.95); border: 1px solid var(--blue); border-radius: 6px;
+    padding: 6px 9px; font-size: 12px; line-height: 1.4; max-width: 240px;
+    box-shadow: 0 8px 20px rgba(0,0,0,.5);
+  }
+  .map-legend {
+    display: flex; flex-wrap: wrap; gap: 10px; margin-top: 8px; font-size: 11px; color: var(--muted);
+  }
+  .leg-item { display: inline-flex; align-items: center; gap: 4px; }
+  .leg-dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
+  .table-box {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 10px; overflow-x: auto;
+  }
+  table { width: 100%; border-collapse: collapse; }
+  th {
+    text-align: left; font-size: 11px; text-transform: uppercase; letter-spacing: .5px;
+    color: var(--muted); background: var(--panel2); padding: 10px 12px;
+    border-bottom: 1px solid var(--border); cursor: pointer; user-select: none;
+  }
+  th:hover { color: var(--text); }
+  td { padding: 9px 12px; border-bottom: 1px solid rgba(39,53,82,.55); white-space: nowrap; }
+  tr:hover td { background: rgba(255,255,255,.03); }
+  tr.open-row td { font-weight: 700; color: #ffffff; background: rgba(34, 197, 94, 0.05); }
+  tr.open-row:hover td { background: rgba(34, 197, 94, 0.10); }
+  tr.selected-row td { background: rgba(56, 189, 248, 0.16) !important; }
+  .pill {
+    display: inline-block; padding: 2px 8px; border-radius: 5px; font-size: 12px; font-weight: 700;
+  }
+  .pill-open { color: var(--green); background: var(--green-bg); border: 1px solid rgba(34,197,94,.45); }
+  .pill-prot { color: var(--amber); background: var(--amber-bg); border: 1px solid rgba(245,158,11,.45); font-weight: 600; }
+  .pill-rally { color: var(--blue); background: var(--blue-bg); border: 1px solid rgba(56,189,248,.45); }
+  .coord-btn {
+    background: var(--panel2); border: 1px solid var(--border); color: var(--blue);
+    padding: 3px 8px; border-radius: 5px; font-family: ui-monospace, Consolas, monospace; font-size: 12px;
+  }
+  .coord-btn:hover { background: var(--blue-bg); border-color: var(--blue); }
+  .coord-group { display: inline-flex; align-items: center; gap: 4px; }
+  .coord-sub { color: var(--muted); font-size: 11px; margin-right: 1px; }
+  .map-selected {
+    margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--border);
+    display: none; align-items: center; justify-content: space-between; gap: 6px; font-size: 12px;
+  }
+  .mono { font-family: ui-monospace, Consolas, monospace; }
+  .muted { color: var(--muted); }
+  .empty { text-align: center; padding: 36px; color: var(--muted); }
+  details.diag {
+    margin-top: 12px; background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 10px 14px;
+  }
+  details.diag pre {
+    background: var(--bg); padding: 10px; border-radius: 6px; overflow-x: auto;
+    font-size: 12px; color: #cbd5e1; max-height: 220px; margin: 8px 0 0;
+  }
+  .toast {
+    position: fixed; bottom: 20px; right: 20px; background: var(--green); color: #052e16;
+    font-weight: 700; padding: 8px 14px; border-radius: 8px; display: none; box-shadow: 0 8px 20px rgba(0,0,0,.4);
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="topbar">
+    <div class="title-group">
+      <span class="title">🎯 Last War Boss Radar</span>
+      <span id="osBadge" class="badge">...</span>
+      <span id="statusBadge" class="badge wait"><span class="dot"></span><span id="statusText">Connecting</span></span>
+      <span id="zoomBadge" class="badge" title="In-game world.get.block zoom & tile span">Zoom: waiting</span>
+      <span id="endpointText" class="muted mono"></span>
+    </div>
+    <div class="actions">
+      <select id="ifaceSelect" title="Capture Interface" style="max-width:260px;">
+        <option value="">Auto Interface</option>
+      </select>
+      <button onclick="restartCapture()" class="primary">Reconnect</button>
+      <button onclick="downloadCsv()">Export CSV</button>
+      <button onclick="clearDb()" class="danger">Clear DB</button>
+    </div>
+  </div>
+
+  <div id="errBanner" class="alert-err"></div>
+
+  <div class="stats-row">
+    <div class="stat-card"><div class="stat-label">Visible</div><div id="stVisible" class="stat-val">0</div></div>
+    <div class="stat-card"><div class="stat-label">Open Now</div><div id="stOpen" class="stat-val" style="color:var(--green)">0</div></div>
+    <div class="stat-card"><div class="stat-label">Protected</div><div id="stProt" class="stat-val" style="color:var(--amber)">0</div></div>
+    <div class="stat-card"><div class="stat-label">Killed / Gone</div><div id="stKilled" class="stat-val" style="color:var(--blue)">0</div></div>
+    <div class="stat-card"><div class="stat-label">Packets / Blocks</div><div id="stPackets" class="stat-val">0 / 0</div></div>
+  </div>
+
+  <div class="filters">
+    <div class="tab-group">
+      <button class="tab active" data-mode="zombie" onclick="setMode('zombie', this)">Zombie Boss Only</button>
+      <button class="tab" data-mode="world" onclick="setMode('world', this)">World Boss (Doom Walker)</button>
+      <button class="tab" data-mode="bosses" onclick="setMode('bosses', this)">+ Doom Elites</button>
+      <button class="tab" data-mode="all" onclick="setMode('all', this)">All Mobs</button>
+    </div>
+    <label class="chip"><input type="checkbox" id="openOnly" onchange="renderTable()"> Open Only</label>
+    <label class="chip"><input type="checkbox" id="sessionOnly" checked onchange="renderTable()"> Current Session</label>
+    <span>Lv <input type="number" id="minLv" placeholder="Min" style="width:66px" oninput="renderTable()"> – <input type="number" id="maxLv" placeholder="Max" style="width:66px" oninput="renderTable()"></span>
+    <select id="maxAge" onchange="renderTable()">
+      <option value="">Seen: Any time</option>
+      <option value="5">Seen &le; 5m</option>
+      <option value="10">Seen &le; 10m</option>
+      <option value="30">Seen &le; 30m</option>
+    </select>
+    <input type="text" id="searchBox" placeholder="Search finder, [tag], coord, ID..." style="flex:1;min-width:190px" oninput="renderTable()">
+    <button id="toggleMapBtn" onclick="toggleMinimap()">Hide Map</button>
+  </div>
+
+  <div class="main-grid" id="mainGrid">
+    <div class="map-panel">
+      <div class="map-head">
+        <span class="map-title">🗺️ Tactical Minimap (0–999)</span>
+        <button onclick="resetMapView()" style="padding:3px 8px;font-size:12px;">Reset View</button>
+      </div>
+      <div class="map-controls">
+        <span class="muted">My Base:</span>
+        <input type="number" id="baseX" min="0" max="999" placeholder="X" style="width:64px" oninput="saveBaseCoords()">
+        <input type="number" id="baseY" min="0" max="999" placeholder="Y" style="width:64px" oninput="saveBaseCoords()">
+        <span id="mapZoomLbl" class="muted mono" style="margin-left:auto;">1.0×</span>
+      </div>
+      <div class="map-canvas-wrap">
+        <canvas id="minimap" width="356" height="356"></canvas>
+        <div id="mapCursor" class="map-cursor mono">(---, ---)</div>
+        <div id="mapTip" class="map-tip"></div>
+      </div>
+      <div class="map-legend">
+        <span class="leg-item"><span class="leg-dot" style="background:var(--green)"></span>Open</span>
+        <span class="leg-item"><span class="leg-dot" style="background:var(--amber)"></span>Protected</span>
+        <span class="leg-item"><span class="leg-dot" style="background:var(--blue)"></span>Rallying</span>
+        <span class="leg-item"><span class="leg-dot" style="background:#22d3ee;border-radius:0;transform:rotate(45deg)"></span>Base</span>
+        <span class="leg-item"><span class="leg-dot" style="background:rgba(99,102,241,.45);border-radius:2px"></span>Scanned</span>
+      </div>
+      <div id="mapSelected" class="map-selected"></div>
+    </div>
+
+    <div class="table-box">
+      <table>
+        <thead>
+          <tr>
+            <th onclick="setSort('level')">Level</th>
+            <th onclick="setSort('type')">Type</th>
+            <th onclick="setSort('x')">Coordinates</th>
+            <th onclick="setSort('dist')">Dist</th>
+            <th onclick="setSort('status')">Status</th>
+            <th onclick="setSort('expiresAtMs')">Remaining</th>
+            <th onclick="setSort('lastSeenMs')">Seen</th>
+            <th onclick="setSort('power')">Power</th>
+            <th onclick="setSort('configId')">Monster ID</th>
+            <th onclick="setSort('finder')">Finder / Alliance</th>
+          </tr>
+        </thead>
+        <tbody id="tbody"></tbody>
+      </table>
+      <div id="emptyMsg" class="empty">Waiting for map packets... Pan around the world map in Last War (~50 tiles to refresh cached sectors).</div>
+    </div>
+  </div>
+
+  <details class="diag" id="diagBox">
+    <summary style="cursor:pointer;font-weight:600;">Capture Diagnostics &amp; tshark Log (<span id="logCount">0</span>)</summary>
+    <pre id="diagLog">Initializing...</pre>
+  </details>
+</div>
+<div id="toast" class="toast"></div>
+
+<script>
+let state = { bosses: [], scannedBoxes: [], stats: {}, logs: [], interfaces: [] };
+let clockOffsetMs = 0;
+let mode = 'zombie';
+let sortKey = 'level';
+let sortAsc = false;
+let ifacesLoaded = false;
+let lastFiltered = [];
+let selectedKey = '';
+let hoveredKey = '';
+let mapCam = { zoom: 1, cx: 500, cy: 500 };
+let mapDrag = null;
+
+function bossKey(b) {
+  return `${b.category}:${b.x}:${b.y}:${b.configId ?? ''}`;
+}
+
+function getBaseCoords() {
+  const bx = document.getElementById('baseX').value;
+  const by = document.getElementById('baseY').value;
+  if (bx === '' || by === '') return null;
+  const x = Number(bx), y = Number(by);
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
+  return { x, y };
+}
+
+function saveBaseCoords() {
+  const bx = document.getElementById('baseX').value;
+  const by = document.getElementById('baseY').value;
+  try { localStorage.setItem('lw_base_pos', JSON.stringify({ x: bx, y: by })); } catch (e) {}
+  renderTable();
+}
+
+(function loadBaseCoords() {
+  try {
+    const raw = localStorage.getItem('lw_base_pos');
+    if (raw) {
+      const p = JSON.parse(raw);
+      if (p.x !== undefined) document.getElementById('baseX').value = p.x;
+      if (p.y !== undefined) document.getElementById('baseY').value = p.y;
+    }
+  } catch (e) {}
+})();
+
+function toggleMinimap() {
+  const grid = document.getElementById('mainGrid');
+  const btn = document.getElementById('toggleMapBtn');
+  const hidden = grid.classList.toggle('map-hidden');
+  btn.textContent = hidden ? 'Show Map' : 'Hide Map';
+  if (!hidden) drawMinimap();
+}
+
+function resetMapView() {
+  mapCam = { zoom: 1, cx: 500, cy: 500 };
+  drawMinimap();
+}
+
+function setMode(m, btn) {
+  mode = m;
+  document.querySelectorAll('.tab').forEach(b => b.classList.remove('active'));
+  btn.classList.add('active');
+  renderTable();
+  fetchState(true);
+}
+
+function setSort(k) {
+  if (sortKey === k) { sortAsc = !sortAsc; }
+  else { sortKey = k; sortAsc = (k === 'x' || k === 'dist' || k === 'finder' || k === 'type'); }
+  renderTable();
+}
+
+function fmtRemaining(targetMs, nowMs, compactMin) {
+  if (!targetMs) return '-';
+  let diff = targetMs - nowMs;
+  if (diff <= 0) return 'Expired';
+  let secs = Math.ceil(diff / 1000);
+  let days = Math.floor(secs / 86400);
+  let rem = secs % 86400;
+  let hrs = Math.floor(rem / 3600);
+  rem = rem % 3600;
+  let mins = Math.floor(rem / 60);
+  let s = rem % 60;
+  if (days > 365) return 'Permanent';
+  if (days > 0) return `${days}d ${String(hrs).padStart(2,'0')}:${String(mins).padStart(2,'0')}:${String(s).padStart(2,'0')}`;
+  if (compactMin && hrs === 0) return `${String(mins).padStart(2,'0')}:${String(s).padStart(2,'0')}`;
+  return `${String(hrs).padStart(2,'0')}:${String(mins).padStart(2,'0')}:${String(s).padStart(2,'0')}`;
+}
+
+function fmtAge(tsMs, nowMs) {
+  if (!tsMs) return '-';
+  let secs = Math.max(0, Math.floor((nowMs - tsMs) / 1000));
+  if (secs < 60) return `${secs}s`;
+  let mins = Math.floor(secs / 60);
+  if (mins < 60) return `${mins}m`;
+  return `${Math.floor(mins / 60)}h`;
+}
+
+function effectiveStatus(b, nowMs) {
+  if (b.protectUntilMs && b.protectUntilMs > nowMs) {
+    return { text: 'Prot ' + fmtRemaining(b.protectUntilMs, nowMs, true), kind: 'prot' };
+  }
+  if (b.status === 'Rallying') return { text: 'Rallying', kind: 'rally' };
+  return { text: 'Open', kind: 'open' };
+}
+
+function copyCoordVal(txt, label, key) {
+  if (key) selectedKey = key;
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(String(txt)).catch(() => {});
+  } else {
+    const ta = document.createElement('textarea');
+    ta.value = String(txt);
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    try { document.execCommand('copy'); } catch (e) {}
+    document.body.removeChild(ta);
+  }
+  const t = document.getElementById('toast');
+  t.textContent = label || `Copied: ${txt}`;
+  t.style.display = 'block';
+  clearTimeout(window._toastTimer);
+  window._toastTimer = setTimeout(() => { t.style.display = 'none'; }, 1800);
+  updateSelectedBar();
+  drawMinimap();
+}
+
+function copyCoords(x, y, key) {
+  copyCoordVal(`${x} ${y}`, `Copied coordinates: (${x}, ${y})`, key);
+}
+
+function updateSelectedBar() {
+  const bar = document.getElementById('mapSelected');
+  if (!bar) return;
+  const b = selectedKey ? lastFiltered.find(it => it._key === selectedKey) : null;
+  if (!b) {
+    bar.style.display = 'none';
+    return;
+  }
+  bar.style.display = 'flex';
+  bar.innerHTML = `<span class="mono muted">Selected (${b.x}, ${b.y})</span><span class="coord-group"><button class="coord-btn" onclick="copyCoordVal('${b.x}', 'Copied X: ${b.x}', '${esc(b._key)}')">Copy X</button><button class="coord-btn" onclick="copyCoordVal('${b.y}', 'Copied Y: ${b.y}', '${esc(b._key)}')">Copy Y</button></span>`;
+}
+
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+function renderTable() {
+  const nowMs = Date.now() + clockOffsetMs;
+  const openOnly = document.getElementById('openOnly').checked;
+  const sessionOnly = document.getElementById('sessionOnly').checked;
+  const minLvVal = document.getElementById('minLv').value;
+  const maxLvVal = document.getElementById('maxLv').value;
+  const maxAgeMin = document.getElementById('maxAge').value;
+  const q = document.getElementById('searchBox').value.trim().toLowerCase();
+  const base = getBaseCoords();
+
+  let filtered = [];
+  let openCount = 0;
+  let protCount = 0;
+
+  for (const b of state.bosses || []) {
+    if (mode === 'zombie' && b.category !== 22) continue;
+    if (mode === 'world' && (b.category !== 5 || b.type === 'Doom Elite')) continue;
+    if (mode === 'bosses' && b.category !== 22 && b.category !== 5) continue;
+    if (sessionOnly && state.sessionStartMs && b.lastSeenMs && b.lastSeenMs < state.sessionStartMs) continue;
+    if (minLvVal !== '' && (b.level === null || b.level < Number(minLvVal))) continue;
+    if (maxLvVal !== '' && (b.level === null || b.level > Number(maxLvVal))) continue;
+    if (maxAgeMin !== '' && b.lastSeenMs && (nowMs - b.lastSeenMs) > Number(maxAgeMin) * 60000) continue;
+
+    const eff = effectiveStatus(b, nowMs);
+    if (openOnly && eff.kind !== 'open') continue;
+
+    if (q) {
+      const hay = `${b.level ?? ''} ${b.type} ${b.x},${b.y} ${b.x} ${b.y} ${b.finder} ${b.configId}`.toLowerCase();
+      if (!hay.includes(q)) continue;
+    }
+
+    if (eff.kind === 'open') openCount++;
+    else if (eff.kind === 'prot') protCount++;
+    const dist = base ? Math.hypot(b.x - base.x, b.y - base.y) : null;
+    filtered.push({ ...b, _eff: eff, _dist: dist, _key: bossKey(b) });
+  }
+
+  filtered.sort((a, b) => {
+    let va = a[sortKey], vb = b[sortKey];
+    if (sortKey === 'status') { va = a._eff.text; vb = b._eff.text; }
+    if (sortKey === 'dist') {
+      va = a._dist == null ? 1e9 : a._dist;
+      vb = b._dist == null ? 1e9 : b._dist;
+    }
+    if (va == null) va = -1;
+    if (vb == null) vb = -1;
+    if (typeof va === 'string') return sortAsc ? va.localeCompare(vb) : vb.localeCompare(va);
+    return sortAsc ? va - vb : vb - va;
+  });
+
+  lastFiltered = filtered;
+  document.getElementById('stVisible').textContent = filtered.length;
+  document.getElementById('stOpen').textContent = openCount;
+  document.getElementById('stProt').textContent = protCount;
+
+  const tbody = document.getElementById('tbody');
+  const emptyMsg = document.getElementById('emptyMsg');
+  if (filtered.length === 0) {
+    tbody.innerHTML = '';
+    emptyMsg.style.display = 'block';
+    updateSelectedBar();
+    drawMinimap();
+    return;
+  }
+  emptyMsg.style.display = 'none';
+
+  tbody.innerHTML = filtered.map(b => {
+    const rem = fmtRemaining(b.expiresAtMs, nowMs, false);
+    const seen = fmtAge(b.lastSeenMs, nowMs);
+    const isOpen = b._eff.kind === 'open' && rem !== 'Expired';
+    const isSel = selectedKey && b._key === selectedKey;
+    const pillClass = b._eff.kind === 'open' ? 'pill-open' : (b._eff.kind === 'prot' ? 'pill-prot' : 'pill-rally');
+    const pow = b.power ? b.power.toLocaleString() : '-';
+    const lvlStr = b.level != null ? `Lv ${b.level}` : '?';
+    const distStr = b._dist != null ? Math.round(b._dist) : '-';
+    const kEsc = esc(b._key);
+    return `<tr class="${isOpen ? 'open-row' : ''}${isSel ? ' selected-row' : ''}" data-key="${kEsc}" onmouseenter="hoveredKey='${kEsc}';drawMinimap();" onmouseleave="if(hoveredKey==='${kEsc}'){hoveredKey='';drawMinimap();}">
+      <td>${esc(lvlStr)}</td>
+      <td>${esc(b.type)}</td>
+      <td><span class="coord-group"><button class="coord-btn" title="Copy X (${b.x})" onclick="copyCoordVal('${b.x}', 'Copied X: ${b.x}', '${kEsc}')"><span class="coord-sub">X:</span>${b.x}</button><button class="coord-btn" title="Copy Y (${b.y})" onclick="copyCoordVal('${b.y}', 'Copied Y: ${b.y}', '${kEsc}')"><span class="coord-sub">Y:</span>${b.y}</button><button class="coord-btn" title="Copy X Y" onclick="copyCoords(${b.x}, ${b.y}, '${kEsc}')">📋</button></span></td>
+      <td class="mono muted">${esc(distStr)}</td>
+      <td><span class="pill ${pillClass}">${esc(b._eff.text)}</span></td>
+      <td class="mono">${esc(rem)}</td>
+      <td class="mono muted">${esc(seen)}</td>
+      <td class="mono">${esc(pow)}</td>
+      <td class="mono muted">${esc(b.configId ?? '')}</td>
+      <td>${esc(b.finder || b.expiresAt || '-')}</td>
+    </tr>`;
+  }).join('');
+
+  updateSelectedBar();
+  drawMinimap();
+}
+
+function worldToScreen(wx, wy, size) {
+  const span = 1000 / mapCam.zoom;
+  const left = mapCam.cx - span / 2;
+  const bottom = mapCam.cy - span / 2;
+  return {
+    sx: ((wx - left) / span) * size,
+    sy: size - ((wy - bottom) / span) * size
+  };
+}
+
+function screenToWorld(sx, sy, size) {
+  const span = 1000 / mapCam.zoom;
+  const left = mapCam.cx - span / 2;
+  const bottom = mapCam.cy - span / 2;
+  return {
+    wx: left + (sx / size) * span,
+    wy: bottom + ((size - sy) / size) * span
+  };
+}
+
+function drawMinimap() {
+  const canvas = document.getElementById('minimap');
+  if (!canvas || canvas.offsetParent === null) return;
+  const dpr = window.devicePixelRatio || 1;
+  const cssSize = canvas.clientWidth || 356;
+  if (canvas.width !== Math.round(cssSize * dpr) || canvas.height !== Math.round(cssSize * dpr)) {
+    canvas.width = Math.round(cssSize * dpr);
+    canvas.height = Math.round(cssSize * dpr);
+  }
+  const ctx = canvas.getContext('2d');
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  const size = cssSize;
+
+  ctx.fillStyle = '#070b14';
+  ctx.fillRect(0, 0, size, size);
+
+  // Scanned sector shading
+  const boxes = state.scannedBoxes || [];
+  if (boxes.length) {
+    ctx.fillStyle = 'rgba(99, 102, 241, 0.14)';
+    for (const [x0, y0, x1, y1] of boxes) {
+      const p0 = worldToScreen(x0, y1, size);
+      const p1 = worldToScreen(x1, y0, size);
+      const w = Math.max(1, p1.sx - p0.sx);
+      const h = Math.max(1, p1.sy - p0.sy);
+      ctx.fillRect(p0.sx, p0.sy, w, h);
+    }
+  }
+
+  // Coordinate grid (every 100 tiles)
+  ctx.strokeStyle = 'rgba(139, 155, 184, 0.16)';
+  ctx.lineWidth = 1;
+  ctx.fillStyle = 'rgba(139, 155, 184, 0.45)';
+  ctx.font = '10px ui-monospace, Consolas, monospace';
+  for (let g = 0; g <= 1000; g += 100) {
+    const px = worldToScreen(g, 0, size).sx;
+    ctx.beginPath(); ctx.moveTo(px, 0); ctx.lineTo(px, size); ctx.stroke();
+    const py = worldToScreen(0, g, size).sy;
+    ctx.beginPath(); ctx.moveTo(0, py); ctx.lineTo(size, py); ctx.stroke();
+    if (g > 0 && g < 1000 && g % 200 === 0) {
+      ctx.fillText(String(g), px + 2, size - 4);
+      ctx.fillText(String(g), 3, py - 2);
+    }
+  }
+
+  // Capitol zone reference (~450..550)
+  const c0 = worldToScreen(450, 550, size);
+  const c1 = worldToScreen(550, 450, size);
+  ctx.save();
+  ctx.setLineDash([4, 3]);
+  ctx.strokeStyle = 'rgba(245, 158, 11, 0.25)';
+  ctx.strokeRect(c0.sx, c0.sy, c1.sx - c0.sx, c1.sy - c0.sy);
+  ctx.restore();
+
+  // Boss / mob markers (draw small/protected first, open bosses on top)
+  const ordered = [...lastFiltered].sort((a, b) => {
+    const rank = m => m.category === 4 ? 0 : (m._eff.kind === 'open' ? 2 : 1);
+    return rank(a) - rank(b);
+  });
+
+  for (const b of ordered) {
+    const pt = worldToScreen(b.x, b.y, size);
+    if (pt.sx < -12 || pt.sx > size + 12 || pt.sy < -12 || pt.sy > size + 12) continue;
+
+    let color = '#64748b';
+    let r = 2.5;
+    if (b.category !== 4) {
+      if (b._eff.kind === 'open') { color = '#22c55e'; r = 4.6; }
+      else if (b._eff.kind === 'prot') { color = '#f59e0b'; r = 3.8; }
+      else { color = '#38bdf8'; r = 4.2; }
+    }
+
+    const isFocus = (b._key === selectedKey || b._key === hoveredKey);
+    if (isFocus) {
+      ctx.beginPath();
+      ctx.arc(pt.sx, pt.sy, r + 4.5, 0, Math.PI * 2);
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 1.6;
+      ctx.stroke();
+    }
+
+    ctx.beginPath();
+    ctx.arc(pt.sx, pt.sy, r, 0, Math.PI * 2);
+    ctx.fillStyle = color;
+    ctx.fill();
+    if (b.category !== 4) {
+      ctx.strokeStyle = '#070b14';
+      ctx.lineWidth = 1;
+      ctx.stroke();
+    }
+
+    if (b.category !== 4 && (mapCam.zoom >= 2.2 || isFocus || (b._eff.kind === 'open' && ordered.length <= 25))) {
+      ctx.fillStyle = '#e2e8f0';
+      ctx.font = 'bold 10px ui-monospace, Consolas, monospace';
+      ctx.fillText(b.level != null ? `${b.level}` : '?', pt.sx + r + 3, pt.sy + 3);
+    }
+  }
+
+  // Player base diamond marker
+  const base = getBaseCoords();
+  if (base) {
+    const bp = worldToScreen(base.x, base.y, size);
+    ctx.save();
+    ctx.translate(bp.sx, bp.sy);
+    ctx.rotate(Math.PI / 4);
+    ctx.fillStyle = '#22d3ee';
+    ctx.strokeStyle = '#070b14';
+    ctx.lineWidth = 1.5;
+    ctx.fillRect(-5, -5, 10, 10);
+    ctx.strokeRect(-5, -5, 10, 10);
+    ctx.restore();
+  }
+
+  document.getElementById('mapZoomLbl').textContent = `${mapCam.zoom.toFixed(1)}×`;
+}
+
+function findNearestMarker(sx, sy, size) {
+  let best = null;
+  let bestD = 12;
+  for (const b of lastFiltered) {
+    const pt = worldToScreen(b.x, b.y, size);
+    const d = Math.hypot(pt.sx - sx, pt.sy - sy);
+    if (d <= bestD) {
+      bestD = d;
+      best = { boss: b, sx: pt.sx, sy: pt.sy };
+    }
+  }
+  return best;
+}
+
+(function initMinimapEvents() {
+  const canvas = document.getElementById('minimap');
+  const tip = document.getElementById('mapTip');
+  const cursorLbl = document.getElementById('mapCursor');
+  if (!canvas) return;
+
+  canvas.addEventListener('wheel', e => {
+    e.preventDefault();
+    const rect = canvas.getBoundingClientRect();
+    const sx = e.clientX - rect.left;
+    const sy = e.clientY - rect.top;
+    const size = rect.width;
+    const before = screenToWorld(sx, sy, size);
+    const factor = e.deltaY < 0 ? 1.25 : 0.8;
+    const nextZoom = Math.min(16, Math.max(1, mapCam.zoom * factor));
+    mapCam.zoom = nextZoom;
+    if (nextZoom === 1) {
+      mapCam.cx = 500; mapCam.cy = 500;
+    } else {
+      const span = 1000 / nextZoom;
+      const fx = sx / size;
+      const fy = (size - sy) / size;
+      mapCam.cx = Math.min(1000, Math.max(0, before.wx - (fx - 0.5) * span));
+      mapCam.cy = Math.min(1000, Math.max(0, before.wy - (fy - 0.5) * span));
+    }
+    drawMinimap();
+  }, { passive: false });
+
+  canvas.addEventListener('mousedown', e => {
+    mapDrag = { x: e.clientX, y: e.clientY, cx: mapCam.cx, cy: mapCam.cy, moved: 0 };
+  });
+
+  window.addEventListener('mousemove', e => {
+    if (!mapDrag) return;
+    const rect = canvas.getBoundingClientRect();
+    const dx = e.clientX - mapDrag.x;
+    const dy = e.clientY - mapDrag.y;
+    mapDrag.moved = Math.max(mapDrag.moved, Math.hypot(dx, dy));
+    if (mapCam.zoom > 1) {
+      const span = 1000 / mapCam.zoom;
+      mapCam.cx = Math.min(1000, Math.max(0, mapDrag.cx - (dx / rect.width) * span));
+      mapCam.cy = Math.min(1000, Math.max(0, mapDrag.cy + (dy / rect.height) * span));
+      drawMinimap();
+    }
+  });
+
+  window.addEventListener('mouseup', () => { mapDrag = null; });
+
+  canvas.addEventListener('mousemove', e => {
+    const rect = canvas.getBoundingClientRect();
+    const sx = e.clientX - rect.left;
+    const sy = e.clientY - rect.top;
+    const size = rect.width;
+    const w = screenToWorld(sx, sy, size);
+    const wx = Math.min(999, Math.max(0, Math.round(w.wx)));
+    const wy = Math.min(999, Math.max(0, Math.round(w.wy)));
+    cursorLbl.textContent = `(${wx}, ${wy})`;
+
+    if (mapDrag && mapDrag.moved > 3) {
+      tip.style.display = 'none';
+      return;
+    }
+
+    const hit = findNearestMarker(sx, sy, size);
+    if (hit) {
+      const b = hit.boss;
+      hoveredKey = b._key;
+      const nowMs = Date.now() + clockOffsetMs;
+      const rem = fmtRemaining(b.expiresAtMs, nowMs, false);
+      const distLine = b._dist != null ? ` · ${Math.round(b._dist)} tiles` : '';
+      const finderLine = b.finder ? `<br><span class="muted">${esc(b.finder)}</span>` : '';
+      tip.innerHTML = `<strong>Lv ${esc(b.level ?? '?')} ${esc(b.type)}</strong><br>(${b.x}, ${b.y})${esc(distLine)}<br>${esc(b._eff.text)} · ${esc(rem)}${finderLine}`;
+      tip.style.display = 'block';
+      tip.style.left = Math.min(size - 190, Math.max(8, hit.sx + 10)) + 'px';
+      tip.style.top = Math.max(8, hit.sy - 48) + 'px';
+    } else {
+      hoveredKey = '';
+      tip.style.display = 'none';
+    }
+    drawMinimap();
+  });
+
+  canvas.addEventListener('mouseleave', () => {
+    hoveredKey = '';
+    tip.style.display = 'none';
+    cursorLbl.textContent = '(---, ---)';
+    drawMinimap();
+  });
+
+  canvas.addEventListener('click', e => {
+    if (mapDrag && mapDrag.moved > 4) return;
+    const rect = canvas.getBoundingClientRect();
+    const hit = findNearestMarker(e.clientX - rect.left, e.clientY - rect.top, rect.width);
+    if (!hit) return;
+    const b = hit.boss;
+    copyCoords(b.x, b.y, b._key);
+    renderTable();
+    const row = document.querySelector(`tr[data-key="${CSS.escape(b._key)}"]`);
+    if (row) row.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+  });
+
+  window.addEventListener('resize', drawMinimap);
+})();
+
+let stateInFlight = false;
+let statePending = false;
+
+async function fetchState(force) {
+  if (stateInFlight) {
+    if (force) statePending = true;
+    return;
+  }
+  stateInFlight = true;
+  try {
+    const reqMode = mode;
+    const res = await fetch('/api/state?mode=' + encodeURIComponent(reqMode));
+    const data = await res.json();
+    state = data;
+    clockOffsetMs = (data.serverTimeMs || Date.now()) - Date.now();
+
+    document.getElementById('osBadge').textContent = data.os || '';
+    const sb = document.getElementById('statusBadge');
+    const st = document.getElementById('statusText');
+    st.textContent = data.status || 'Unknown';
+    sb.className = 'badge ' + (data.status === 'Live' ? 'live' : (data.error ? 'err' : 'wait'));
+
+    const ep = data.host ? `${data.host}:${data.port || ''} (${data.interface || 'auto'})` : '';
+    document.getElementById('endpointText').textContent = ep;
+
+    const zb = document.getElementById('zoomBadge');
+    const zi = data.zoomInfo;
+    if (zi) {
+      const vl = zi.viewLvl != null ? `View L${zi.viewLvl}` : 'View';
+      if (zi.points > 0) {
+        zb.className = 'badge live';
+        zb.textContent = `${vl} · ${zi.w}×${zi.h} (${zi.points} pts)`;
+      } else {
+        zb.className = 'badge wait';
+        zb.textContent = `${vl} · ${zi.w}×${zi.h} (0 pts — zoom in)`;
+      }
+    } else {
+      zb.className = 'badge';
+      zb.textContent = 'Zoom: waiting';
+    }
+
+    const errEl = document.getElementById('errBanner');
+    if (data.error) {
+      errEl.style.display = 'block';
+      errEl.textContent = `Capture notice: ${data.error}`;
+    } else {
+      errEl.style.display = 'none';
+    }
+
+    if (!ifacesLoaded && data.interfaces && data.interfaces.length) {
+      const sel = document.getElementById('ifaceSelect');
+      for (const line of data.interfaces) {
+        const m = line.match(/^\s*(\d+)\.\s+(.*)$/);
+        const opt = document.createElement('option');
+        opt.value = m ? m[1] : line;
+        opt.textContent = line;
+        sel.appendChild(opt);
+      }
+      if (data.interface) sel.value = String(data.interface);
+      ifacesLoaded = true;
+    }
+
+    const s = data.stats || {};
+    document.getElementById('stKilled').textContent = s.killed || 0;
+    document.getElementById('stPackets').textContent = `${s.rawLines || 0} / ${s.blocks || 0}`;
+    document.getElementById('logCount').textContent = (data.logs || []).length;
+    document.getElementById('diagLog').textContent = (data.logs || []).join('\n') || 'No diagnostic messages yet.';
+
+    renderTable();
+  } catch (e) {
+    document.getElementById('statusText').textContent = 'Disconnected';
+    document.getElementById('statusBadge').className = 'badge err';
+  } finally {
+    stateInFlight = false;
+    if (statePending) {
+      statePending = false;
+      fetchState(true);
+    }
+  }
+}
+
+async function restartCapture() {
+  const iface = document.getElementById('ifaceSelect').value;
+  await fetch('/api/restart', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ interface: iface })
+  });
+  setTimeout(fetchState, 400);
+}
+
+async function clearDb() {
+  selectedKey = '';
+  hoveredKey = '';
+  await fetch('/api/clear', { method: 'POST' });
+  fetchState();
+}
+
+function downloadCsv() {
+  const ozb = mode === 'zombie' ? '1' : '0';
+  window.location.href = `/api/export.csv?only_zombie_bosses=${ozb}&mode=${encodeURIComponent(mode)}`;
+}
+
+fetchState();
+setInterval(fetchState, 1000);
+setInterval(renderTable, 1000);
+</script>
+</body>
+</html>
+"""
+
+
+def make_handler(controller):
+    class ScannerHandler(http.server.BaseHTTPRequestHandler):
+
+        def log_message(self, fmt, *args):
+            pass
+
+
+        def _send_json(self, code, obj):
+            raw = json.dumps(obj).encode('utf-8')
+            self.send_response(code)
+            self.send_header('Content-Type', 'application/json; charset=utf-8')
+            self.send_header('Cache-Control', 'no-store')
+            self.send_header('Content-Length', str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+
+        def do_GET(self):
+            parsed = urllib.parse.urlparse(self.path)
+
+            if parsed.path == '/':
+                raw = HTML_PAGE.encode('utf-8')
+                self.send_response(200)
+                self.send_header('Content-Type', 'text/html; charset=utf-8')
+                self.send_header('Content-Length', str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                return
+
+            if parsed.path == '/api/state':
+                qs = urllib.parse.parse_qs(parsed.query)
+                req_mode = qs.get('mode', ['all'])[0]
+                self._send_json(200, controller.get_state_json(mode=req_mode))
+                return
+
+            if parsed.path == '/api/export.csv':
+                qs = urllib.parse.parse_qs(parsed.query)
+                ozb = qs.get('only_zombie_bosses', ['0'])[0] == '1'
+                req_mode = qs.get('mode', [None])[0]
+                csv_bytes = controller.build_csv_string(only_zombie_bosses=ozb, mode=req_mode).encode('utf-8')
+                self.send_response(200)
+                self.send_header('Content-Type', 'text/csv; charset=utf-8')
+                self.send_header('Content-Disposition', 'attachment; filename="zombie_bosses.csv"')
+                self.send_header('Content-Length', str(len(csv_bytes)))
+                self.end_headers()
+                self.wfile.write(csv_bytes)
+                return
+
+            self.send_error(404)
+
+
+        def do_POST(self):
+            parsed = urllib.parse.urlparse(self.path)
+            length = int(self.headers.get('Content-Length') or 0)
+            body = self.rfile.read(length) if length > 0 else b'{}'
+
+            if parsed.path == '/api/restart':
+                try:
+                    data = json.loads(body.decode('utf-8'))
+                except Exception:
+                    data = {}
+
+                controller.trigger_restart(interface=data.get('interface'))
+                self._send_json(200, {'ok': True})
+                return
+
+            if parsed.path == '/api/clear':
+                controller.clear_database()
+                self._send_json(200, {'ok': True})
+                return
+
+            self.send_error(404)
+
+
+    return ScannerHandler
+
+
+def main():
+    _configure_console_utf8()
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument('--pcap', type=pathlib.Path, default=None, help='Read a pcap/pcapng file instead of live capture')
+    ap.add_argument('--ui-only', action='store_true', default=False, help='Open Web UI on existing database without capturing')
+    ap.add_argument('--interface', default=None, help='Capture interface')
+    ap.add_argument('--host', default=None, help='Game server IP')
+    ap.add_argument('--port', type=int, default=None, help='Game server TCP port (auto-detects 12241 or 12xxx)')
+    ap.add_argument('--server', type=int, default=2241, help='In-game server/kingdom number')
+    ap.add_argument('--output', type=pathlib.Path, default=default_output_path(), help='Directory to save SQLite/CSVs')
+    ap.add_argument('--clear-db', action='store_true', default=False, help='Clear database before starting')
+    ap.add_argument('--ui-host', default='127.0.0.1', help='Web UI bind host (default: 127.0.0.1)')
+    ap.add_argument('--ui-port', type=int, default=8765, help='Web UI port (default: 8765)')
+    ap.add_argument('--no-browser', action='store_true', default=False, help='Do not open browser automatically')
+    args = ap.parse_args()
+
+    if zstd is None and stdlib_zstd is None and not shutil.which('zstd'):
+        raise SystemExit('Zstandard support required: pip install zstandard (or Python 3.14+).')
+
+    controller = ScannerController(args)
+    controller.start()
+    httpd = http.server.ThreadingHTTPServer((args.ui_host, args.ui_port), make_handler(controller))
+    display_host = '127.0.0.1' if args.ui_host == '0.0.0.0' else args.ui_host
+    url = f'http://{display_host}:{args.ui_port}/'
+    print(f'Loaded {len(controller.monster_catalog)} monster definitions.', flush=True)
+    print(f'Last War Boss Radar Web UI running at: {url}', flush=True)
+    print(f'Database & CSV directory: {controller.output}', flush=True)
+    print('Press Ctrl+C to stop.', flush=True)
+
+    is_root = (not IS_WINDOWS and hasattr(os, 'geteuid') and os.geteuid() == 0)
+
+    if not args.no_browser and not is_root:
+        try:
+            webbrowser.open(url)
+        except Exception:
+            pass
+
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        print('\nShutting down...', flush=True)
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        controller.stop()
+
+
+if __name__ == '__main__':
+    main()
